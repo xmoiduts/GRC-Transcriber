@@ -28,12 +28,9 @@ delay between API call: 我们不会在启动听写的一瞬间填满并行度�
 slice是segment bar 中用于存储segment起止点的变量，目前它与QT相耦合，不利于headless. 我们将单独设立一个class, 仅用于存储slices，同时具备对cli (尚未开发)和qt GUI的兼容。
 
 slices 应当盛放slice的时间信息，同时对每种slice，设置以下状态：
-idle (白) | selected to transcribe (灰) | transcribing (蓝) | transcribe done (绿) |  transcribe failure (红) ， 将可通过transcription new tab 鼠标右键设置状态：selected/done/failure -> idle | idle <-> selected
-鼠标右键ctx菜单：单独一行： 
-```
-reset to idle
-(or select this slice | for idle slice)
-```
+idle (白 `#FFFFFF`) | selected (灰 `#E3E3E3`) | waiting_transcode (浅黄 `#FFF3B0`) | transcoding (橙 `#FFA500`) | transcoded/waiting API (浅青 `#B0E0E6`) | transcribing (蓝 `#4169E1`) | done (绿 `#32CD32`) | failure (红 `#FF0000`)
+右键：非 idle → reset to idle；idle ↔ selected。进行中状态也可 reset 回 idle 以便重跑。
+音频尺寸检查结果不进状态机，由 `audio_decision` + 锯齿边表达。
 
 ------
 

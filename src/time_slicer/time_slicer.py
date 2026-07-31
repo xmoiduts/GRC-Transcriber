@@ -2,7 +2,7 @@ import math
 
 PADDING = 9  # seconds
 SLICE_DURATION_MINUTES = 10
-TARGET_MAX_FILE_SIZE = 25 * 1024 * 1024  # 15MB in bytes (60% of 25MB), not hard limit
+TARGET_MAX_FILE_SIZE = 25 * 1024 * 1024  # 25MB hard limit used for slice duration planning
 MIN_TRANSCODE_BITRATE = 128000  # 128kbps - minimum bitrate for transcoding
 
 def get_time_slices(total_duration, audio_bitrate, can_copy_codec, has_perturbation):

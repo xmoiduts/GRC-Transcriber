@@ -30,6 +30,7 @@ class SegmentBar(QFrame):
         self.slice_manager = SliceManager()
         self.slice_manager.slice_status_changed.connect(self.on_slice_status_changed)
         self.slice_manager.slices_updated.connect(self.update)
+        self.slice_manager.decision_changed.connect(lambda _i: self.update())
         
         # For marking slices during hover/transcription
         self.marked_slices = set()  # Set of slice indices to mark with thick border
@@ -137,7 +138,10 @@ class SegmentBar(QFrame):
         # Update legacy segment_status for compatibility
         status_map = {
             SliceStatus.IDLE.value: "pending",
-            SliceStatus.SELECTED.value: "pending",  # Selected slices show as pending in old system
+            SliceStatus.SELECTED.value: "pending",
+            SliceStatus.WAITING_TRANSCODE.value: "in_progress",
+            SliceStatus.TRANSCODING.value: "in_progress",
+            SliceStatus.TRANSCODED.value: "in_progress",
             SliceStatus.TRANSCRIBING.value: "in_progress",
             SliceStatus.DONE.value: "completed",
             SliceStatus.FAILURE.value: "error"
@@ -240,8 +244,18 @@ class SegmentBar(QFrame):
 
             painter.drawRoundedRect(segment_rect, 5, 5)
 
-            # Draw serrated edges if transcoding is needed
-            if self.needs_transcoding:
+            # Draw serrated edges when this slice needs transcoding
+            slice_needs_transcode = False
+            if hasattr(self, 'slice_manager') and i < self.slice_manager.get_slice_count():
+                decision = self.slice_manager.get_audio_decision(i)
+                if decision is not None and getattr(decision, "mode", None) == "transcode":
+                    slice_needs_transcode = True
+                elif decision is None and self.needs_transcoding:
+                    # Fallback while check is still running
+                    slice_needs_transcode = True
+            elif self.needs_transcoding:
+                slice_needs_transcode = True
+            if slice_needs_transcode:
                 self._draw_serrated_edges(painter, segment_rect)
 
             # Draw start delimiter line if the actual transcribe start time is altered.
@@ -280,11 +294,14 @@ class SegmentBar(QFrame):
             return "#FFFFFF"
             
         colors = {
-            SliceStatus.IDLE: "#FFFFFF",      # White
-            SliceStatus.SELECTED: "#E3E3E3",  # Light Gray
-            SliceStatus.TRANSCRIBING: "#4169E1",  # Royal Blue
-            SliceStatus.DONE: "#32CD32",      # Lime Green
-            SliceStatus.FAILURE: "#FF0000"    # Red
+            SliceStatus.IDLE: "#FFFFFF",              # White
+            SliceStatus.SELECTED: "#E3E3E3",          # Light Gray
+            SliceStatus.WAITING_TRANSCODE: "#FFF3B0", # Light yellow
+            SliceStatus.TRANSCODING: "#FFA500",       # Orange
+            SliceStatus.TRANSCODED: "#B0E0E6",        # Powder blue
+            SliceStatus.TRANSCRIBING: "#4169E1",      # Royal Blue
+            SliceStatus.DONE: "#32CD32",              # Lime Green
+            SliceStatus.FAILURE: "#FF0000",           # Red
         }
         return colors.get(slice_status, "#FFFFFF")
 

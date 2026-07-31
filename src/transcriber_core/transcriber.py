@@ -107,100 +107,93 @@ class WhisperTranscriber:
         
         return True
 
-    def transcribe(self, 
-                   input_file: str | Path, 
-                   display_start: int,
-                   actual_start: int, 
-                   duration: int,
-                   cleanup_tmp: bool = True,
-                   log_callback: Optional[Callable[[str], None]] = None,
-                   perturbation_seed: Optional[int] = None,
-                   needs_transcoding: bool = False,
-                   target_bitrate: int = 128000,
-                   output_format: Optional[str] = None,
-                   preserve_audio_clips: bool = False,
-                   dry_run: bool = False) -> Optional[dict]:
+    def get_result_dir_for(self, input_file: str | Path) -> str:
+        """Compute (and create) the sanitized result directory for an input file."""
+        input_path = Path(input_file).resolve()
+        safe_file_stem = self._sanitize_filename(input_path.stem)
+        result_dir = self.result_dir / safe_file_stem
+        result_dir.mkdir(parents=True, exist_ok=True)
+        return str(result_dir)
+
+    def prepare_audio_segment(
+        self,
+        input_file: str | Path,
+        display_start: int,
+        actual_start: int,
+        duration: int,
+        log_callback: Optional[Callable[[str], None]] = None,
+        progress_callback: Optional[Callable[[float], None]] = None,
+        perturbation_seed: Optional[int] = None,
+        needs_transcoding: bool = False,
+        target_bitrate: int = 128000,
+        output_format: Optional[str] = None,
+        preserve_audio_clips: bool = False,
+        stop_flag: Optional[Callable[[], bool]] = None,
+    ) -> Optional[dict]:
         """
-        Transcribe an audio segment using OpenAI's Whisper API.
-        
-        Args:
-            input_file: Path to input media file
-            display_start: Display timestamp in seconds (for output filename)
-            actual_start: Actual start time in seconds for cutting the audio
-            duration: Duration to transcribe in seconds
-            cleanup_tmp: Whether to remove temporary files after transcription
-            log_callback: Optional callback function for logging
-            perturbation_seed: Optional seed for audio perturbation to bypass caching
-            needs_transcoding: Whether transcoding is needed (determined by time_slicer)
-            target_bitrate: Target bitrate in bps for transcoding (default 128000 = 128kbps)
-            output_format: Output format when transcoding (e.g., 'm4a'). None means keep original.
-            preserve_audio_clips: Whether to preserve the cut audio clip in the result directory.
-            dry_run: If True, skip the API call and return a dummy result.
-            
-        Returns:
-            dict: Transcription result from Whisper API
-            None: If transcription fails
+        Cut/copy/transcode one slice into a temp audio file.
+
+        Returns dict with keys: audio_segment, result_dir, result_file, duration,
+        actual_start, display_start — or None on failure.
         """
         try:
-            # Slice boundaries are expected to be integer seconds.
-            # Normalize defensively so filenames never contain decimal points.
             display_start = int(display_start)
             actual_start = int(actual_start)
             duration = int(duration)
 
-            # Set the log callback for configuration manager
             self.config_manager.set_log_callback(log_callback)
+            self._log(log_callback, "Preparing audio segment...")
 
-            self._log(log_callback, "Starting transcription process...")
-
-            # Prepare file paths
             input_path = Path(input_file).resolve()
-            file_stem = input_path.stem
-            
-            # Determine output format
             if output_format is None:
-                # Keep original format
                 output_ext = self._get_output_format(input_path)
             else:
-                # Use specified format (e.g., 'm4a' for transcoding)
                 output_ext = output_format
-            
-            # Sanitize filenames to avoid path length issues
-            safe_file_stem = self._sanitize_filename(file_stem, log_callback=log_callback)
-            
-            # Generate unique temporary filename to avoid concurrent conflicts
-            # Format: {safe_file_stem}_ss{display_start}-t{duration}_cut.{format}
-            audio_segment = self.tmp_dir / f"{safe_file_stem}_ss{display_start}-t{duration}_cut.{output_ext}"
-            
+
+            safe_file_stem = self._sanitize_filename(
+                input_path.stem, log_callback=log_callback
+            )
+            audio_segment = (
+                self.tmp_dir
+                / f"{safe_file_stem}_ss{display_start}-t{duration}_cut.{output_ext}"
+            )
             self._log(log_callback, f"Using temporary audio file: {audio_segment}")
-            
-            # Cut audio segment using ffmpeg with optional perturbation and transcoding
+
+            cut_duration = duration - (actual_start - display_start)
             self._log(log_callback, "Cutting audio segment...")
             if needs_transcoding:
-                self._log(log_callback, f"Transcoding audio to {target_bitrate/1000:.0f}kbps...")
+                self._log(
+                    log_callback,
+                    f"Transcoding audio to {target_bitrate / 1000:.0f}kbps...",
+                )
             if not self._cut_audio_segment(
-                input_path, audio_segment, actual_start, 
-                duration - (actual_start - display_start), log_callback,
+                input_path,
+                audio_segment,
+                actual_start,
+                cut_duration,
+                log_callback,
                 perturbation_seed=perturbation_seed,
                 needs_transcoding=needs_transcoding,
-                target_bitrate=target_bitrate):
+                target_bitrate=target_bitrate,
+                progress_callback=progress_callback,
+                stop_flag=stop_flag,
+            ):
                 return None
-            
-            # Calculate and log SHA256 if perturbation was applied
+
             if perturbation_seed is not None:
                 sha256_hash = self._calculate_sha256(audio_segment)
-                self._log(log_callback, f"Perturbed audio segment created. Seed: {perturbation_seed:04x}, SHA256: {sha256_hash}")
+                self._log(
+                    log_callback,
+                    f"Perturbed audio segment created. Seed: {perturbation_seed:04x}, "
+                    f"SHA256: {sha256_hash}",
+                )
 
-            # Prepare output directory and file with sanitized names
             result_dir = self.result_dir / safe_file_stem
             result_dir.mkdir(parents=True, exist_ok=True)
-            
-            # Preserve audio clip if requested
+
             if preserve_audio_clips:
                 clips_dir = result_dir / "audio-clips"
                 clips_dir.mkdir(exist_ok=True)
-                # Copy the temporary audio file to the clips directory
-                # Use the same filename as the temporary file
                 clip_path = clips_dir / audio_segment.name
                 shutil.copy2(audio_segment, clip_path)
                 self._log(log_callback, f"Preserved audio clip to: {clip_path}")
@@ -208,65 +201,120 @@ class WhisperTranscriber:
             result_file = result_dir / f"{audio_segment.stem}_result.json"
             self._log(log_callback, f"Will save result to: {result_file}")
 
-            # Skip API call if dry run
+            return {
+                "audio_segment": audio_segment,
+                "result_dir": result_dir,
+                "result_file": result_file,
+                "duration": duration,
+                "actual_start": actual_start,
+                "display_start": display_start,
+            }
+        except Exception as e:
+            self._log(log_callback, f"Audio preparation failed: {e}")
+            return None
+
+    def transcribe_prepared(
+        self,
+        prepared: dict,
+        cleanup_tmp: bool = True,
+        log_callback: Optional[Callable[[str], None]] = None,
+        dry_run: bool = False,
+    ) -> Optional[dict]:
+        """Call Whisper API (or dry-run) on a prepared audio segment."""
+        try:
+            audio_segment = Path(prepared["audio_segment"])
+            result_dir = Path(prepared["result_dir"])
+            result_file = Path(prepared["result_file"])
+            duration = int(prepared["duration"])
+            actual_start = int(prepared["actual_start"])
+            display_start = int(prepared["display_start"])
+
+            self.config_manager.set_log_callback(log_callback)
+
             if dry_run:
                 self._log(log_callback, "Dry run enabled: Skipping API call.")
                 result = {
                     "text": "[DRY RUN] Audio processed but not transcribed.",
                     "segments": [],
                     "words": [],
-                    "duration": duration
+                    "duration": duration,
                 }
-                # Save dummy result
-                with open(result_file, 'w', encoding='utf-8') as f:
+                with open(result_file, "w", encoding="utf-8") as f:
                     json.dump(result, f, ensure_ascii=False, indent=2)
-                
-                return {
-                    "result": result,
-                    "result_dir": str(result_dir)
-                }
+                return {"result": result, "result_dir": str(result_dir)}
 
-            # Call Whisper API
             self._log(log_callback, "Calling Whisper API...")
             result = self._call_whisper_api(
-                audio_segment, 
-                result_file, 
+                audio_segment,
+                result_file,
                 actual_start,
                 display_start,
-                log_callback
+                log_callback,
             )
 
-            # Cleanup if requested
             if cleanup_tmp and audio_segment.exists():
                 self._log(log_callback, "Cleaning up temporary files...")
                 audio_segment.unlink()
 
-            
             if result:
                 self._log(log_callback, "Transcription completed successfully C.")
-                # Return both result and the directory path for GUI integration
-                return {
-                    "result": result,
-                    "result_dir": str(result_dir)
-                }
-            else:
-                self._log(log_callback, "Transcription failed.")
-                return None
-
+                return {"result": result, "result_dir": str(result_dir)}
+            self._log(log_callback, "Transcription failed.")
+            return None
         except Exception as e:
             self._log(log_callback, f"Transcription failed: {e}")
             return None
 
+    def transcribe(
+        self,
+        input_file: str | Path,
+        display_start: int,
+        actual_start: int,
+        duration: int,
+        cleanup_tmp: bool = True,
+        log_callback: Optional[Callable[[str], None]] = None,
+        progress_callback: Optional[Callable[[float], None]] = None,
+        perturbation_seed: Optional[int] = None,
+        needs_transcoding: bool = False,
+        target_bitrate: int = 128000,
+        output_format: Optional[str] = None,
+        preserve_audio_clips: bool = False,
+        dry_run: bool = False,
+        stop_flag: Optional[Callable[[], bool]] = None,
+    ) -> Optional[dict]:
+        """Convenience wrapper: prepare then transcribe one slice."""
+        prepared = self.prepare_audio_segment(
+            input_file=input_file,
+            display_start=display_start,
+            actual_start=actual_start,
+            duration=duration,
+            log_callback=log_callback,
+            progress_callback=progress_callback,
+            perturbation_seed=perturbation_seed,
+            needs_transcoding=needs_transcoding,
+            target_bitrate=target_bitrate,
+            output_format=output_format,
+            preserve_audio_clips=preserve_audio_clips,
+            stop_flag=stop_flag,
+        )
+        if prepared is None:
+            return None
+        return self.transcribe_prepared(
+            prepared,
+            cleanup_tmp=cleanup_tmp,
+            log_callback=log_callback,
+            dry_run=dry_run,
+        )
+
     def _get_output_format(self, input_file: Path) -> str:
         """Determine appropriate output format based on input file."""
         input_ext = input_file.suffix.lower()
-        
-        # For common lossy formats, maintain original format
-        if input_ext in ['.mp3']:
-            return input_ext[1:]  # Remove dot
-        
+
+        if input_ext in [".mp3", ".webm", ".m4a"]:
+            return input_ext[1:]
+
         # For container formats (mp4, flv, etc), extract to m4a
-        return 'm4a'
+        return "m4a"
 
     def _calculate_sha256(self, file_path: Path) -> str:
         """Calculate SHA256 hash of a file."""
@@ -276,93 +324,155 @@ class WhisperTranscriber:
                 sha256_hash.update(byte_block)
         return sha256_hash.hexdigest()
 
-    def _cut_audio_segment(self, 
-                        input_file: Path, 
-                        output_file: Path, 
-                        start_time: int, 
-                        duration: int,
-                        log_callback: Optional[Callable[[str], None]] = None,
-                        perturbation_seed: Optional[int] = None,
-                        needs_transcoding: bool = False,
-                        target_bitrate: int = 128000) -> bool:
-        """Cut audio segment using ffmpeg with format-specific optimizations, optional perturbation, and transcoding."""
+    def _cut_audio_segment(
+        self,
+        input_file: Path,
+        output_file: Path,
+        start_time: int,
+        duration: int,
+        log_callback: Optional[Callable[[str], None]] = None,
+        perturbation_seed: Optional[int] = None,
+        needs_transcoding: bool = False,
+        target_bitrate: int = 128000,
+        progress_callback: Optional[Callable[[float], None]] = None,
+        stop_flag: Optional[Callable[[], bool]] = None,
+    ) -> bool:
+        """Cut audio segment using ffmpeg with copy/transcode and progress reporting."""
         import ffmpeg
         import subprocess
+
         try:
-            # Base stream with timing
             if start_time > 0:
                 stream = ffmpeg.input(str(input_file), ss=start_time, t=duration)
             else:
                 # Don't use ss for the start of the file to avoid skipping initial audio
                 # if video stream starts later than audio stream (input seeking alignment issue)
                 stream = ffmpeg.input(str(input_file), t=duration)
-            
-            # Get input format
+
             input_ext = input_file.suffix.lower()
             output_ext = output_file.suffix.lower()
-            
-            # Configure output options based on format
+
             output_options = {
-                'vn': None,  # No video
+                "vn": None,  # No video
+                "progress": "pipe:1",
             }
-            
-            # Check if we need to apply perturbation
+
             if perturbation_seed is not None:
-                # Apply perturbation using audio filters
-                # Generate deterministic noise based on seed
-                # The noise level is extremely low (0.0005 = 0.05% of original volume)
-                
-                # Create noise source with same duration and seed
-                # Using anoisesrc filter to generate white noise
-                noise = ffmpeg.input(f"anoisesrc=d={duration}:a=0.0005:r=44100:seed={perturbation_seed}", f='lavfi')
-                
-                # Mix original audio with noise
-                stream = ffmpeg.filter([stream, noise], 'amix', inputs=2, duration='first')
-                
-                # Force re-encoding when perturbation is applied
-                self._log(log_callback, f"Applying audio perturbation with seed: {perturbation_seed:04x}")
-            
-            # Apply transcoding if needed
-            if needs_transcoding:
-                # Transcode to target bitrate
-                output_options['acodec'] = 'aac' if output_ext == '.m4a' else 'libmp3lame'
-                output_options['b:a'] = str(target_bitrate)
-                self._log(log_callback, f"Transcoding audio to {target_bitrate/1000:.0f}kbps")
+                noise = ffmpeg.input(
+                    f"anoisesrc=d={duration}:a=0.0005:r=44100:seed={perturbation_seed}",
+                    f="lavfi",
+                )
+                stream = ffmpeg.filter(
+                    [stream, noise], "amix", inputs=2, duration="first"
+                )
+                self._log(
+                    log_callback,
+                    f"Applying audio perturbation with seed: {perturbation_seed:04x}",
+                )
+
+            if needs_transcoding or perturbation_seed is not None:
+                if output_ext == ".m4a":
+                    output_options["acodec"] = "aac"
+                elif output_ext == ".mp3":
+                    output_options["acodec"] = "libmp3lame"
+                else:
+                    output_options["acodec"] = "aac"
+                output_options["b:a"] = str(target_bitrate)
+                self._log(
+                    log_callback,
+                    f"Transcoding audio to {target_bitrate / 1000:.0f}kbps",
+                )
             else:
-                # Can copy: use copy codec when format matches
-                if input_ext == output_ext and input_ext in ['.mp3', '.m4a']:
-                    output_options['acodec'] = 'copy'
-            
-            # Build ffmpeg command
+                # Copy when container/codec pair is known-safe for Whisper
+                copyable = [".mp3", ".m4a", ".webm"]
+                if output_ext in copyable:
+                    # Prefer copy even when remuxing into a matching audio-only container
+                    if input_ext == output_ext or (
+                        input_ext in [".mp4", ".m4a"] and output_ext == ".m4a"
+                    ) or (input_ext == ".webm" and output_ext == ".webm"):
+                        output_options["acodec"] = "copy"
+
             cmd = (
-                stream
-                .output(str(output_file), **output_options)
-                .overwrite_output()  # Add this line to overwrite existing files
+                stream.output(str(output_file), **output_options)
+                .global_args("-hide_banner", "-nostats")
+                .overwrite_output()
                 .compile()
             )
-            
-            # Print the command that will be executed
+
             self._log(log_callback, f"Executing FFmpeg command: {' '.join(cmd)}")
-            
+
             process = subprocess.Popen(
-                cmd, 
-                stdout=subprocess.PIPE, 
-                stderr=subprocess.PIPE, 
-                encoding='utf-8', 
-                universal_newlines=True
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                encoding="utf-8",
+                universal_newlines=True,
+                bufsize=1,
             )
-            
-            while True:
-                output = process.stderr.readline()
-                if output == '' and process.poll() is not None:
-                    break
-                if output:
-                    self._log(log_callback, output.strip())
-            
-            rc = process.poll()
-            return rc == 0
+
+            import threading
+
+            duration_us = max(int(duration) * 1_000_000, 1)
+            stop_watcher = threading.Event()
+
+            def _handle_progress_line(line: str):
+                line = line.strip()
+                if not line or "=" not in line:
+                    return
+                key, _, value = line.partition("=")
+                if key == "out_time_us":
+                    try:
+                        out_time_us = int(value)
+                        if progress_callback and duration_us > 0:
+                            pct = min(100.0, (out_time_us / duration_us) * 100.0)
+                            progress_callback(pct)
+                    except ValueError:
+                        pass
+                elif key == "progress" and value == "end":
+                    if progress_callback:
+                        progress_callback(100.0)
+
+            def _drain_stdout():
+                if not process.stdout:
+                    return
+                for line in process.stdout:
+                    _handle_progress_line(line)
+
+            def _drain_stderr():
+                if not process.stderr:
+                    return
+                for line in process.stderr:
+                    text = line.strip()
+                    if text:
+                        self._log(log_callback, text)
+
+            t_out = threading.Thread(target=_drain_stdout, daemon=True)
+            t_err = threading.Thread(target=_drain_stderr, daemon=True)
+            t_out.start()
+            t_err.start()
+
+            while process.poll() is None:
+                if stop_flag and stop_flag():
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                    self._log(log_callback, "FFmpeg terminated by stop request")
+                    stop_watcher.set()
+                    t_out.join(timeout=1)
+                    t_err.join(timeout=1)
+                    return False
+                stop_watcher.wait(0.1)
+
+            t_out.join(timeout=2)
+            t_err.join(timeout=2)
+            return process.returncode == 0
         except ffmpeg.Error as e:
             self._log(log_callback, f"FFmpeg error: {e.stderr}")
+            return False
+        except Exception as e:
+            self._log(log_callback, f"FFmpeg error: {e}")
             return False
 
     def _call_whisper_api(self,
