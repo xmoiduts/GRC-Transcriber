@@ -9,3 +9,7 @@ gemini-3-flash的缺点：
 - using non-existing start time
 - time label broken (e.g. `{1334.5}`  ->  `{133b` ) 
 - duplicating lines with just time label and no content
+
+
+# context engineering:
+No {end_time} value in context, only include {start_time} values in context sent to AI.

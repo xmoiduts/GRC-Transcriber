@@ -1,3 +1,7 @@
+# 进入界面
+进入界面时，如果没读到csv文件就重新尝试读取一次，替换掉cutpoint和assemble的无效默认值，让用户能一次性从此开始干活
+
+
 # 听写
 引入VAD分段，
     - [x] VAD展示
@@ -7,6 +11,9 @@
 重写transcriber log界面。
 // transcription overlay 放入次级文件夹
 bugfix: 为什么youtube 128k音频源会被本软件判定为需要重编码？
+
+# 合并拼句结果
+在assemble sentence card中，增加一个按钮，点击后将拼句结果合并到`句轴原文.txt`中。
 
 # 轴位调整：
 ## Misc：
