@@ -330,7 +330,9 @@ proxies:
 
 tasks:
   transcription:
-    max_segment_size: 15 # MB
+    segment_size_soft_limit_mb: 15  # trigger real packet walk / prefer transcode estimate
+    segment_size_hard_limit_mb: 25  # Whisper API hard limit; oversize must re-encode
+    min_transcode_bitrate_kbps: 128
     default_segment_duration: 180 # seconds
     overlap: 9 # seconds
     models:
