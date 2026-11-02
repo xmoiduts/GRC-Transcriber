@@ -3,11 +3,17 @@ from __future__ import annotations
 import math
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from threading import Event, Lock
+from threading import Event, Lock, local
 from typing import Callable, Optional
 
 import numpy as np
 
+from src.vad.auto_slicer import (
+    AutoSliceProbeTask,
+    SliceLengthPreset,
+    choose_auto_cut_point,
+    is_tail_cut,
+)
 from src.vad.models import (
     AudioStrengthPatch,
     EPSILON,
@@ -251,37 +257,7 @@ class ChunkedVadCoordinator:
         return analysis_range, list(speech_segments), analysis_range.end_sec
 
     def _build_strength_patch(self, confirmed_range: VadTimeRange) -> AudioStrengthPatch | None:
-        aligned_patch = _align_strength_patch_range(
-            time_range=confirmed_range,
-            media_duration_sec=self._request.media_duration_sec,
-            points_per_second=self._request.amplitude_points_per_second,
-        )
-        if aligned_patch is None:
-            return None
-
-        values = extract_audio_strength_range_series(
-            media_path=self._request.media_path,
-            time_range=aligned_patch.time_range,
-            points_per_second=self._request.amplitude_points_per_second,
-            sample_rate=self._request.amplitude_sample_rate,
-            should_stop=self._effective_should_stop,
-            normalize=False,
-        )
-        if len(values) == 0:
-            return None
-
-        patch_time_range = VadTimeRange(
-            aligned_patch.time_range.start_sec,
-            min(
-                aligned_patch.time_range.start_sec + (len(values) / self._request.amplitude_points_per_second),
-                self._request.media_duration_sec,
-            ),
-        )
-        return AudioStrengthPatch(
-            time_range=patch_time_range,
-            start_index=aligned_patch.start_index,
-            values=np.asarray(values, dtype=np.float32),
-        )
+        return _extract_range_strength_patch(self._request, confirmed_range, self._effective_should_stop)
 
     def _merge_confirmed_result(
         self,
@@ -420,6 +396,214 @@ class ChunkedVadCoordinator:
         return self._abort_event.is_set() or (
             self._should_stop is not None and self._should_stop()
         )
+
+
+class ParallelAutoSliceCoordinator:
+    """Probe Auto Slice windows concurrently and report each chosen cut as it lands."""
+
+    def __init__(
+        self,
+        engine_factory: Callable[[], object],
+        store: InMemoryVadResultStore | None = None,
+    ):
+        self._engine_factory = engine_factory
+        self._store = store or InMemoryVadResultStore()
+
+    def run(
+        self,
+        request: VadAnalysisRequest,
+        probe_plan: list[AutoSliceProbeTask],
+        preset: SliceLengthPreset,
+        max_workers: int,
+        should_stop: Optional[Callable[[], bool]] = None,
+        on_partial_update: Optional[Callable[[VadPartialAnalysisOutput], None]] = None,
+    ) -> VadAnalysisOutput:
+        if int(max_workers) <= 0:
+            raise ValueError("max_workers must be positive")
+
+        self._request = request
+        self._preset = preset
+        self._should_stop = should_stop
+        self._on_partial_update = on_partial_update
+        self._abort_event = Event()
+        self._state_lock = Lock()
+        self._thread_state = local()
+        self._active_ranges: list[VadTimeRange] = []
+        self._processed_ranges: list[VadTimeRange] = []
+        self._strength_peak = 0.0
+        self._total_windows = len(probe_plan)
+        self._finished_windows = 0
+        self._cut_secs: list[float] = []
+
+        if probe_plan:
+            worker_count = min(int(max_workers), len(probe_plan))
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                futures = [executor.submit(self._run_task, task) for task in probe_plan]
+                for future in as_completed(futures):
+                    try:
+                        future.result()
+                    except Exception:
+                        self._abort_event.set()
+                        raise
+
+        return VadAnalysisOutput(
+            amplitude_peak=self._strength_peak if request.include_amplitude else None,
+            vad_result=self._store.get_result(request.media_path, request.engine_key),
+            status_message=(
+                f"Auto Slice ready: {self._total_windows} windows, {len(self._cut_secs)} cuts"
+            ),
+        )
+
+    def _thread_engine(self):
+        engine = getattr(self._thread_state, "engine", None)
+        if engine is None:
+            engine = self._engine_factory()
+            self._thread_state.engine = engine
+        return engine
+
+    def _run_task(self, task: AutoSliceProbeTask):
+        self._raise_if_stopped()
+        engine = self._thread_engine()
+        window = task.probe_range
+        self._push_active_range(window)
+        try:
+            strength_patch = None
+            if self._request.include_amplitude:
+                strength_patch = _extract_range_strength_patch(self._request, window, self._effective_should_stop)
+            segments = engine.analyze_range(
+                media_path=self._request.media_path,
+                time_range=window,
+                media_duration_sec=self._request.media_duration_sec,
+                should_stop=self._effective_should_stop,
+            )
+            self._raise_if_stopped()
+            cut_sec = choose_auto_cut_point(
+                base_sec=task.base_sec,
+                duration_sec=self._request.media_duration_sec,
+                preset=self._preset,
+                speech_segments=list(segments),
+                strength_patch=strength_patch,
+            )
+            if is_tail_cut(cut_sec, self._request.media_duration_sec):
+                cut_sec = None
+        except Exception:
+            self._pop_active_range(window)
+            raise
+
+        self._merge_window_result(window, list(segments), strength_patch, cut_sec)
+
+    def _merge_window_result(
+        self,
+        window: VadTimeRange,
+        segments: list[SpeechSegment],
+        strength_patch: AudioStrengthPatch | None,
+        cut_sec: float | None,
+    ):
+        with self._state_lock:
+            self._remove_active_range(window)
+            if strength_patch is not None and len(strength_patch.values) > 0:
+                self._strength_peak = max(self._strength_peak, float(np.max(strength_patch.values)))
+            self._processed_ranges = _merge_ranges([*self._processed_ranges, window])
+            vad_result = self._store.merge_range_result(
+                media_path=self._request.media_path,
+                engine_key=self._request.engine_key,
+                duration_sec=self._request.media_duration_sec,
+                time_range=window,
+                speech_segments=segments,
+            )
+            self._finished_windows += 1
+            if cut_sec is not None:
+                self._cut_secs.append(float(cut_sec))
+            update = VadPartialAnalysisOutput(
+                amplitude_patch=strength_patch,
+                amplitude_peak=self._strength_peak if self._request.include_amplitude else None,
+                vad_result=vad_result,
+                processed_ranges=list(self._processed_ranges),
+                active_ranges=list(self._active_ranges),
+                status_message=self._build_progress_message(),
+                confirmed_cut_sec=cut_sec,
+            )
+        self._emit_partial_update(update)
+
+    def _push_active_range(self, time_range: VadTimeRange):
+        with self._state_lock:
+            self._active_ranges.append(time_range)
+            update = VadPartialAnalysisOutput(
+                processed_ranges=list(self._processed_ranges),
+                active_ranges=list(self._active_ranges),
+                status_message=self._build_progress_message(),
+            )
+        self._emit_partial_update(update)
+
+    def _pop_active_range(self, time_range: VadTimeRange):
+        with self._state_lock:
+            self._remove_active_range(time_range)
+
+    def _remove_active_range(self, time_range: VadTimeRange):
+        for index, item in enumerate(self._active_ranges):
+            if (
+                abs(item.start_sec - time_range.start_sec) <= EPSILON
+                and abs(item.end_sec - time_range.end_sec) <= EPSILON
+            ):
+                del self._active_ranges[index]
+                return
+
+    def _build_progress_message(self) -> str:
+        return (
+            f"Auto Slice probing {self._finished_windows}/{self._total_windows} windows "
+            f"({len(self._active_ranges)} running), {len(self._cut_secs)} cuts"
+        )
+
+    def _emit_partial_update(self, update: VadPartialAnalysisOutput):
+        if self._on_partial_update is not None:
+            self._on_partial_update(update)
+
+    def _raise_if_stopped(self):
+        if self._effective_should_stop():
+            raise VadProcessingCancelled()
+
+    def _effective_should_stop(self) -> bool:
+        return self._abort_event.is_set() or (
+            self._should_stop is not None and self._should_stop()
+        )
+
+
+def _extract_range_strength_patch(
+    request: VadAnalysisRequest,
+    time_range: VadTimeRange,
+    should_stop: Optional[Callable[[], bool]] = None,
+) -> AudioStrengthPatch | None:
+    aligned_patch = _align_strength_patch_range(
+        time_range=time_range,
+        media_duration_sec=request.media_duration_sec,
+        points_per_second=request.amplitude_points_per_second,
+    )
+    if aligned_patch is None:
+        return None
+
+    values = extract_audio_strength_range_series(
+        media_path=request.media_path,
+        time_range=aligned_patch.time_range,
+        points_per_second=request.amplitude_points_per_second,
+        sample_rate=request.amplitude_sample_rate,
+        should_stop=should_stop,
+        normalize=False,
+    )
+    if len(values) == 0:
+        return None
+
+    patch_time_range = VadTimeRange(
+        aligned_patch.time_range.start_sec,
+        min(
+            aligned_patch.time_range.start_sec + (len(values) / request.amplitude_points_per_second),
+            request.media_duration_sec,
+        ),
+    )
+    return AudioStrengthPatch(
+        time_range=patch_time_range,
+        start_index=aligned_patch.start_index,
+        values=np.asarray(values, dtype=np.float32),
+    )
 
 
 def _align_strength_patch_range(

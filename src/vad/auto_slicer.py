@@ -28,8 +28,49 @@ SLICE_LENGTH_PRESETS = {
 }
 
 
+TAIL_CUT_MIN_SECONDS = 3.0
+
+
+@dataclass(frozen=True)
+class AutoSliceProbeTask:
+    index: int
+    base_sec: float
+    target_sec: float
+    probe_range: VadTimeRange
+
+
 def get_slice_length_preset(label: str) -> SliceLengthPreset:
     return SLICE_LENGTH_PRESETS.get(label, SLICE_LENGTH_PRESETS["~10min"])
+
+
+def build_auto_slice_probe_plan(
+    base_sec: float,
+    duration_sec: float,
+    preset: SliceLengthPreset,
+) -> list[AutoSliceProbeTask]:
+    base_sec = max(float(base_sec), 0.0)
+    duration_sec = float(duration_sec)
+    tasks = []
+    k = 1
+    while True:
+        target_sec = base_sec + k * preset.seconds
+        if target_sec >= duration_sec:
+            break
+        nominal_base_sec = target_sec - preset.seconds
+        tasks.append(
+            AutoSliceProbeTask(
+                index=k - 1,
+                base_sec=nominal_base_sec,
+                target_sec=target_sec,
+                probe_range=build_probe_range(nominal_base_sec, duration_sec, preset),
+            )
+        )
+        k += 1
+    return tasks
+
+
+def is_tail_cut(cut_sec: float, duration_sec: float, min_tail_sec: float = TAIL_CUT_MIN_SECONDS) -> bool:
+    return float(duration_sec) - float(cut_sec) < float(min_tail_sec)
 
 
 def build_probe_range(base_sec: float, duration_sec: float, preset: SliceLengthPreset) -> VadTimeRange:

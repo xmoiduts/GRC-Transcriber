@@ -116,6 +116,7 @@ class VadPartialAnalysisOutput:
     processed_ranges: list[VadTimeRange] = field(default_factory=list)
     active_ranges: list[VadTimeRange] = field(default_factory=list)
     status_message: str = ""
+    confirmed_cut_sec: float | None = None
 
 
 @dataclass

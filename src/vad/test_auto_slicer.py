@@ -10,7 +10,12 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import vad.service as service_module
-from vad.auto_slicer import choose_auto_cut_point, get_slice_length_preset
+from vad.auto_slicer import (
+    build_auto_slice_probe_plan,
+    choose_auto_cut_point,
+    get_slice_length_preset,
+    is_tail_cut,
+)
 from vad.models import AudioStrengthPatch, SpeechSegment, VadAnalysisRequest, VadTimeRange
 from vad.service import VadApplicationService
 
@@ -62,6 +67,56 @@ class TestAutoSlicer(unittest.TestCase):
         )
 
         self.assertAlmostEqual(cut, 42.0)
+
+
+class TestAutoSliceProbePlan(unittest.TestCase):
+    def test_ten_minute_plan_steps_by_slice_length_and_stops_before_end(self):
+        plan = build_auto_slice_probe_plan(0.0, 5846.0, get_slice_length_preset("~10min"))
+
+        self.assertEqual([task.target_sec for task in plan], [600.0 * k for k in range(1, 10)])
+        for task in plan:
+            self.assertEqual(task.base_sec, task.target_sec - 600.0)
+            self.assertEqual(task.probe_range.start_sec, task.target_sec - 60.0)
+            self.assertEqual(task.probe_range.end_sec, task.target_sec + 60.0)
+            self.assertAlmostEqual(task.probe_range.duration_sec, 120.0)
+
+    def test_plan_starts_from_latest_cut(self):
+        plan = build_auto_slice_probe_plan(1234.0, 5846.0, get_slice_length_preset("~10min"))
+
+        self.assertEqual(plan[0].target_sec, 1834.0)
+        self.assertEqual(plan[-1].target_sec, 5434.0)
+
+    def test_plan_is_empty_when_less_than_one_slice_remains(self):
+        plan = build_auto_slice_probe_plan(5415.0, 5846.8, get_slice_length_preset("~10min"))
+
+        self.assertEqual(plan, [])
+
+    def test_last_window_is_clipped_to_media_end(self):
+        plan = build_auto_slice_probe_plan(0.0, 1230.0, get_slice_length_preset("~10min"))
+
+        self.assertEqual([task.target_sec for task in plan], [600.0, 1200.0])
+        self.assertEqual(plan[-1].probe_range.end_sec, 1230.0)
+
+    def test_hard_preset_window_ends_at_target(self):
+        plan = build_auto_slice_probe_plan(0.0, 400.0, get_slice_length_preset("<3min"))
+
+        self.assertEqual(
+            [(task.probe_range.start_sec, task.probe_range.end_sec) for task in plan],
+            [(120.0, 180.0), (300.0, 360.0)],
+        )
+
+    def test_cut_near_media_end_is_tail(self):
+        duration = 1230.0
+        cut = choose_auto_cut_point(
+            base_sec=600.0,
+            duration_sec=duration,
+            preset=get_slice_length_preset("~10min"),
+            speech_segments=[SpeechSegment(1140.0, 1228.5)],
+        )
+
+        self.assertGreater(cut, 1228.0)
+        self.assertTrue(is_tail_cut(cut, duration))
+        self.assertFalse(is_tail_cut(1200.0, duration))
 
 
 class TestRangeStrengthService(unittest.TestCase):

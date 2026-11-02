@@ -1,4 +1,6 @@
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -10,8 +12,10 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 import vad.coordinator as coordinator_module
+from vad.auto_slicer import build_auto_slice_probe_plan, get_slice_length_preset
 from vad.coordinator import (
     ChunkedVadCoordinator,
+    ParallelAutoSliceCoordinator,
     ParallelVadConfig,
     _align_strength_patch_range,
     _covered_ratio,
@@ -182,6 +186,152 @@ class TestChunkedVadCoordinator(unittest.TestCase):
             (cached.speech_segments[-1].start_sec, cached.speech_segments[-1].end_sec),
             (980.0, 990.0),
         )
+
+
+def _fake_strength_extractor(
+    media_path,
+    time_range,
+    points_per_second=50,
+    sample_rate=8000,
+    should_stop=None,
+    normalize=False,
+):
+    sample_count = max(int(round(time_range.duration_sec * points_per_second)), 1)
+    return np.full(sample_count, 0.25, dtype=np.float32)
+
+
+class TestParallelAutoSliceCoordinator(unittest.TestCase):
+    def setUp(self):
+        self._original_extractor = coordinator_module.extract_audio_strength_range_series
+        coordinator_module.extract_audio_strength_range_series = _fake_strength_extractor
+
+    def tearDown(self):
+        coordinator_module.extract_audio_strength_range_series = self._original_extractor
+
+    def _run(self, engine_factory, duration_sec, max_workers, store=None):
+        preset = get_slice_length_preset("~10min")
+        plan = build_auto_slice_probe_plan(0.0, duration_sec, preset)
+        request = VadAnalysisRequest(
+            media_path="demo.wav",
+            time_range=VadTimeRange(plan[0].probe_range.start_sec, plan[-1].probe_range.end_sec),
+            media_duration_sec=duration_sec,
+            amplitude_points_per_second=2,
+            amplitude_sample_rate=8,
+        )
+        partial_updates = []
+        coordinator = ParallelAutoSliceCoordinator(engine_factory, store=store)
+        output = coordinator.run(
+            request=request,
+            probe_plan=plan,
+            preset=preset,
+            max_workers=max_workers,
+            on_partial_update=partial_updates.append,
+        )
+        return plan, output, partial_updates
+
+    def test_runs_windows_concurrently_and_reports_every_cut(self):
+        counter_lock = threading.Lock()
+        concurrency = {"current": 0, "peak": 0}
+        engine_threads = []
+
+        class FakeEngine:
+            def __init__(self):
+                engine_threads.append(threading.get_ident())
+
+            def analyze_range(self, media_path, time_range, media_duration_sec, should_stop=None):
+                with counter_lock:
+                    concurrency["current"] += 1
+                    concurrency["peak"] = max(concurrency["peak"], concurrency["current"])
+                time.sleep(0.02)
+                with counter_lock:
+                    concurrency["current"] -= 1
+                center = (time_range.start_sec + time_range.end_sec) / 2.0
+                return [
+                    SpeechSegment(time_range.start_sec, center - 2.0),
+                    SpeechSegment(center + 2.0, time_range.end_sec),
+                ]
+
+        store = InMemoryVadResultStore()
+        plan, output, partial_updates = self._run(FakeEngine, 5846.0, max_workers=3, store=store)
+
+        cuts = sorted(update.confirmed_cut_sec for update in partial_updates if update.confirmed_cut_sec is not None)
+        self.assertEqual(cuts, [task.target_sec for task in plan])
+        self.assertEqual(concurrency["peak"], 3)
+        self.assertLessEqual(len(engine_threads), 3)
+        self.assertEqual(output.status_message, f"Auto Slice ready: {len(plan)} windows, {len(plan)} cuts")
+
+        cached = store.get_result("demo.wav", "silero")
+        self.assertEqual(len(cached.covered_ranges), len(plan))
+        self.assertEqual(len(cached.speech_segments), 2 * len(plan))
+        self.assertEqual(len(output.vad_result.speech_segments), 2 * len(plan))
+        self.assertAlmostEqual(output.amplitude_peak, 0.25)
+
+    def test_merge_keeps_previously_cached_segments(self):
+        class FakeEngine:
+            def analyze_range(self, media_path, time_range, media_duration_sec, should_stop=None):
+                return []
+
+        store = InMemoryVadResultStore()
+        store.merge_range_result(
+            media_path="demo.wav",
+            engine_key="silero",
+            duration_sec=1900.0,
+            time_range=VadTimeRange(0.0, 100.0),
+            speech_segments=[SpeechSegment(10.0, 20.0)],
+        )
+        self._run(FakeEngine, 1900.0, max_workers=4, store=store)
+
+        cached = store.get_result("demo.wav", "silero")
+        self.assertEqual([(s.start_sec, s.end_sec) for s in cached.speech_segments], [(10.0, 20.0)])
+        self.assertEqual(len(cached.covered_ranges), 4)
+
+    def test_tail_cut_is_dropped(self):
+        class FakeEngine:
+            def analyze_range(self, media_path, time_range, media_duration_sec, should_stop=None):
+                if time_range.end_sec >= media_duration_sec:
+                    return [SpeechSegment(time_range.start_sec, media_duration_sec - 1.5)]
+                center = (time_range.start_sec + time_range.end_sec) / 2.0
+                return [
+                    SpeechSegment(time_range.start_sec, center - 2.0),
+                    SpeechSegment(center + 2.0, time_range.end_sec),
+                ]
+
+        plan, output, partial_updates = self._run(FakeEngine, 1201.0, max_workers=2)
+
+        self.assertEqual([task.target_sec for task in plan], [600.0, 1200.0])
+        cuts = [update.confirmed_cut_sec for update in partial_updates if update.confirmed_cut_sec is not None]
+        self.assertEqual(cuts, [600.0])
+        self.assertEqual(output.status_message, "Auto Slice ready: 2 windows, 1 cuts")
+
+    def test_stop_cancels_queued_windows(self):
+        analyzed = []
+
+        class FakeEngine:
+            def analyze_range(self, media_path, time_range, media_duration_sec, should_stop=None):
+                analyzed.append(time_range.start_sec)
+                return []
+
+        preset = get_slice_length_preset("~10min")
+        plan = build_auto_slice_probe_plan(0.0, 5846.0, preset)
+        request = VadAnalysisRequest(
+            media_path="demo.wav",
+            time_range=VadTimeRange(plan[0].probe_range.start_sec, plan[-1].probe_range.end_sec),
+            media_duration_sec=5846.0,
+            amplitude_points_per_second=2,
+            amplitude_sample_rate=8,
+        )
+        coordinator = ParallelAutoSliceCoordinator(FakeEngine)
+        with self.assertRaises(Exception) as context:
+            coordinator.run(
+                request=request,
+                probe_plan=plan,
+                preset=preset,
+                max_workers=1,
+                should_stop=lambda: len(analyzed) >= 2,
+            )
+
+        self.assertEqual(type(context.exception).__name__, "VadProcessingCancelled")
+        self.assertEqual(len(analyzed), 2)
 
 
 if __name__ == "__main__":
