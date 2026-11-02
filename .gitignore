@@ -13,3 +13,5 @@ config.yaml
 model_selector_starred.yaml
 desktop.ini
 *.docx
+# local translation background notes, read by agent only; history kept by OneDrive
+context-cards/

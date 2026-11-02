@@ -87,13 +87,32 @@ between 15 and 16. Slight media/text overlap with end of 15 — assemble keeps b
 # Limitation:
 hard limit <600s media length, exceeding = crash on 82% progress.
 
+# Slicing policy (current)
+
+Start with the ~10min plan: `alignment_slicer.py` defaults (`--max-t 600 --target-t 500 --min-t 380`). Do not pre-slice to 3min.
+
+Split further only for chunks that fail with a length-class error:
+
+- `POST /alignment` returns HTTP 524 (no 202 / `job.id` within Cloudflare's 120s), or another size/length rejection such as 413.
+- Job `failed` with `PROVIDER_ERROR` dying around ~82% after a long `aligning` plateau, still failing after the client's retry.
+
+Only the failed chunk is re-sliced; finished `.srt` stay. Step down one rung at a time:
+
+| Rung | Flags |
+| --- | --- |
+| 1 (default) | `--max-t 600 --target-t 500 --min-t 380` |
+| 2 | `--max-t 300 --target-t 240 --min-t 150` |
+| 3 | `--max-t 180 --target-t 140 --min-t 90` |
+
+To re-slice one chunk, either split its row in the plan CSV (`start,end` sentence timestamps) into rows on sentence boundaries and `cut --plan`, or run the slicer with the next rung's flags into a scratch dir and copy in only the leaves covering the failed range. Move the failed parent `.mp3`/`.txt` out of `aligning/` so the client does not resubmit it. A leaf that still fails at rung 3 is usually lyric ≠ audio, not length (see 3-1-2 above).
+
 # Field notes — 2026-09-24（花降る日々、 / 花降るラジオ）
 
 ~2130s source mp3, axis `花降-句轴原文.txt` (869 sentences). Same three-step pipeline as 2026-08-03. Client is `src/cdgz_aligner_integration/huhu_align.py`. Token stays in project-root `config.yaml` (`api.providers.cdgz`); Bearer only, no Cookie or CSRF.
 
 ## What finished
 
-Slicer flags that cleared Cloudflare and the aligner:
+On this run every ~500s slice hit 524, so the whole axis was re-sliced to 3min. Under the current policy above this is rung 3, applied only to chunks that fail. Flags that cleared Cloudflare and the aligner here:
 
 ```text
 --max-t 180 --target-t 140 --min-t 90

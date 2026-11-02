@@ -20,6 +20,7 @@ tab that writes artifacts consumed by the rest of the pipeline.
 
 - `src/scripts/alignment_slicer.py` — cut media on sentence-axis boundaries; emit `*-ss<N:int>-t<M:int>.mp3` + matching `.txt`
   - `ss` and `t` definitions per ffmpeg CLI args
+  - Use the ~10min defaults first; re-slice only chunks that fail on length (524 / ~82% `PROVIDER_ERROR`). See "Slicing policy" in [`notes-from-runs.md`](notes-from-runs.md).
 - `src/scripts/assemble_aligned_axis.py` — merge existing `*-ss<N:int>-t<M:int>.srt` → `句轴原文_aligned.txt` (`global = local + ss`)
 - Ad-hoc client used in field runs: `aligning/huhu_align.py` under a transcription result (loads token from `config.yaml`; not a full product module)
 

@@ -61,6 +61,8 @@ Tool: `src/scripts/agentic_assemble.py`, run from the git root. Briefs for subag
 
    Trailing punctuation is stripped per line (`--keep-punct` to keep it). If `句轴原文.txt` already exists the script stops; ask the user before rerunning with `--force`.
 
+8. Alignment gate. Look for `句轴原文_aligned.txt` beside `句轴原文.txt` (leaf `.srt` under `aligning/`). If it is missing, stop and ask the user (AskQuestion) whether to run the `cdgz-aligner` skill next or continue with the unaligned axis. Do not start translation or any other downstream step before the user answers.
+
 ## Orchestrator rules
 
 - Do not Read part files and do not quote sentences. You handle receipts, lint summaries, and verdicts only.
@@ -69,4 +71,4 @@ Tool: `src/scripts/agentic_assemble.py`, run from the git root. Briefs for subag
 
 ## Reply
 
-The output of `status`, then the `WROTE ...` line from merge.
+The output of `status`, then the `WROTE ...` line from merge, then the alignment gate result (aligned file found, or the question to the user).
