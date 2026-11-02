@@ -428,11 +428,15 @@ class TranscriptionNewTab(TabInterface):
             self.segment_bar.set_segments([])
             self.check_status_label.setText("")
 
-    def replace_slices(self, file_path, duration, slices):
-        """Replace only the slice data, preserving transcoding settings."""
+    def replace_slices(self, file_path, duration, slices, needs_transcoding=None, target_bitrate=None):
+        """Replace the slice data; transcoding hints are kept unless given."""
         self.file_path = file_path
         self.duration = duration
         self.slices = slices
+        if needs_transcoding is not None:
+            self.needs_transcoding = needs_transcoding
+        if target_bitrate is not None:
+            self.target_bitrate = target_bitrate
         if self.file_path and self.duration:
             display_path = add_zero_wide_char_to_str(self.file_path)
             self.file_info_label.setText(

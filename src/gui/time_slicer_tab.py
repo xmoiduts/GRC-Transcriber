@@ -6,7 +6,7 @@ from PyQt5.QtCore import Qt, QTimer, QEvent, QRectF
 from PyQt5.QtGui import QCursor, QPainter, QPen, QColor
 from .tab_interface import TabInterface
 from src.time_slicer.time_slicer import get_time_slices
-from src.time_slicer.probe_media_file import probe_media_file
+from src.transcriber_core.audio_size_checker import invalidate_probe_cache, probe_info_from_file
 from .segment_bar import SegmentBar
 import os
 import sys
@@ -203,6 +203,7 @@ class TimeSlicerTab(TabInterface):
         self.needs_transcoding = False
         self.effective_bitrate = 0
         self.output_format = None
+        self.external_slices = None
         self.current_flying_label = None
 
         self.init_ui()
@@ -351,21 +352,29 @@ class TimeSlicerTab(TabInterface):
         if file_path:
             self.current_file_path = file_path
             self.drop_label.setText("File opened successfully from explorer!")
-            self.parse_file_duration_and_bitrate(file_path)
             self.update_file_info()
     # end click to open file #
 
     def parse_file_duration_and_bitrate(self, file_path):
+        # Packet scan for streams without bit_rate demuxes the whole file
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            self.file_duration, self.file_audio_bitrate, self.can_copy_codec = probe_media_file(file_path)
+            info = probe_info_from_file(file_path)
+            self.file_duration = info.duration
+            self.file_audio_bitrate = info.audio_bitrate
+            self.can_copy_codec = info.can_copy_codec
             codec_str = " (can copy)" if self.can_copy_codec else " (needs transcode)"
             self.file_length_label.setText(
                 f"File length: {self.file_duration:.2f} seconds, "
-                f"Audio bitrate: {self.file_audio_bitrate/1000:.2f} kbps{codec_str}")
+                f"Audio bitrate: {self.file_audio_bitrate/1000:.2f} kbps "
+                f"[{info.bitrate_source}]{codec_str}")
         except Exception as e:
             self.file_length_label.setText(f"Error: {str(e)}")
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def update_file_info(self):
+        self.external_slices = None
         display_path = add_zero_wide_char_to_str(self.current_file_path)
         self.file_path_label.setText(f"File path: {display_path}")
         self.parse_file_duration_and_bitrate(self.current_file_path)
@@ -394,6 +403,8 @@ class TimeSlicerTab(TabInterface):
                 self.file_duration, self.file_audio_bitrate, 
                 self.can_copy_codec, self.has_perturbation
             )
+            if self.external_slices is not None:
+                slices = self.external_slices
             self.needs_transcoding = needs_transcoding
             self.effective_bitrate = effective_bitrate
             self.output_format = output_format
@@ -401,6 +412,17 @@ class TimeSlicerTab(TabInterface):
             # Note: Transcoding info is shown in the segment bar visualization (serrated edges + tooltip)
         else:
             self.segment_bar.set_segments([])
+
+    def apply_external_slices(self, file_path, slices):
+        """Adopt a slice plan pushed from another tab (VAD) and re-probe the file."""
+        if file_path != self.current_file_path:
+            self.current_file_path = file_path
+            display_path = add_zero_wide_char_to_str(file_path)
+            self.file_path_label.setText(f"File path: {display_path}")
+        invalidate_probe_cache(file_path)
+        self.parse_file_duration_and_bitrate(file_path)
+        self.external_slices = list(slices)
+        self.update_segments()
 
     def on_perturbation_changed(self, seed):
         """Handle perturbation toggle - recalculate slicing as it affects can_copy"""

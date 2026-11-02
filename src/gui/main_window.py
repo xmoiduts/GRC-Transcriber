@@ -56,6 +56,9 @@ class MainWindow(QMainWindow):
         self.sentence_aligner_tab.update_from_other_tab(data)
 
     def push_slices_to_transcription(self, file_path, duration, slices):
-        """Replace only the slice data on the Transcription New tab."""
-        self.transcription_new_tab.replace_slices(file_path, duration, slices)
+        """Replace the slice plan on Time Slicer and Transcription New (other tabs untouched)."""
+        self.time_slicer_tab.apply_external_slices(file_path, slices)
+        self.transcription_new_tab.replace_slices(
+            file_path, duration, slices,
+            self.time_slicer_tab.needs_transcoding, self.time_slicer_tab.effective_bitrate)
 
