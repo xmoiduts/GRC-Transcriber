@@ -3,20 +3,16 @@ from PyQt5.QtWidgets import QLabel, QVBoxLayout, QFrame, QHBoxLayout, QPushButto
 from pathlib import Path
 
 from src.configuration_manager.configuration_manager import ConfigManager
-from src.gui.flying_message import show_countdown_message, show_flying_message
+from src.gui.flying_message import show_flying_message
 from src.util.filename_sanitizer import FilenameSanitizer
-from src.vad.auto_slicer import (
-    build_probe_range,
-    choose_auto_cut_point,
-    get_slice_length_preset,
-)
+from src.vad.auto_slicer import build_auto_slice_probe_plan, get_slice_length_preset
 from src.vad.coordinator import ParallelVadConfig
 from src.vad.exporters import build_empty_sentences_srt_filename, export_vad_blocks_to_srt
-from src.vad.models import SpeechSegment, VadTimeRange
+from src.vad.models import EPSILON, SpeechSegment, VadTimeRange
 from .tab_interface import TabInterface
 from .styles.style_manager import get_drop_zone_stylesheet, get_scrollbar_stylesheet
 from .util.add_zero_wide_char_to_str import add_zero_wide_char_to_str
-from .vad_exp.audio_parse_thread import AudioParseThread
+from .vad_exp.audio_parse_thread import AudioParseThread, AutoSliceProbeThread
 from .vad_exp.slicer_preferences import VadSlicerPreferences
 from .vad_exp.timeline_widgets import VadInterval, VadMethodSpec, VadTimelinePanel
 from src.vad.adapters import SileroVadEngine
@@ -24,6 +20,7 @@ from src.vad.service import VadApplicationService
 
 
 APPROVAL_THRESHOLD_SEC = 10 * 60
+APPROVAL_STEP_SEC = 10 * 60
 LONG_MEDIA_PREVIEW_SEC = 3 * 60
 SILERO_ENGINE_KEY = "silero"
 
@@ -44,7 +41,6 @@ class VADExpTab(TabInterface):
         self.processed_ranges = []
         self.pending_approval = False
         self.parse_generation = 0
-        self.navigation_generation = 0
         self.parse_thread = None
         self.active_auto_row = None
         self.row_slice_presets = {}
@@ -53,6 +49,7 @@ class VADExpTab(TabInterface):
         self.vad_service = VadApplicationService([SileroVadEngine()])
         self.parallel_config = self._load_parallel_config()
         config_manager = ConfigManager()
+        self.auto_slice_workers = max(int(config_manager.get_vad_config()["auto_slice_parallel_workers"]), 1)
         paths = config_manager.get_paths_config()
         result_dir = Path(paths.get("result_dir", "./transcription_result"))
         self.filename_sanitizer = FilenameSanitizer(result_dir)
@@ -114,6 +111,13 @@ class VADExpTab(TabInterface):
         self.approve_button.clicked.connect(self._on_approve_clicked)
         self.approve_button.hide()
         gate_layout.addWidget(self.approve_button)
+        self.approve_step_button = QPushButton("Approve +10 min")
+        self.approve_step_button.setToolTip(
+            "Run amplitude + Silero VAD on the next 10 minutes after the contiguous VAD coverage."
+        )
+        self.approve_step_button.clicked.connect(self._on_approve_step_clicked)
+        self.approve_step_button.hide()
+        gate_layout.addWidget(self.approve_step_button)
         root_layout.addWidget(gate_frame)
 
         self.timeline_panel = VadTimelinePanel(self.method_specs)
@@ -123,7 +127,6 @@ class VADExpTab(TabInterface):
         for row in self.timeline_panel.method_rows:
             row.send_slices.connect(self._on_row_send_slices)
             row.export_vad_blocks.connect(self._on_row_export_vad_blocks)
-            row.manual_cut_created.connect(self._on_row_manual_cut_created)
             row.auto_toggled.connect(self._on_row_auto_toggled)
             row.slice_length_changed.connect(self._on_row_slice_length_changed)
             row.set_slice_length_preset(self.default_slice_preset)
@@ -154,7 +157,7 @@ class VADExpTab(TabInterface):
             self.active_auto_row = None
             self.file_info_label.setText("Waiting for broadcast from Time Slicer")
             self.parse_status_label.setText("Waiting for media broadcast")
-            self.approve_button.hide()
+            self._hide_approval_buttons()
             self.timeline_panel.clear_timeline()
             return
 
@@ -172,10 +175,10 @@ class VADExpTab(TabInterface):
             self.pending_approval = True
             self.parse_status_label.setText(
                 "Long media detected (>10 min). Previewing first 3 minutes strength. "
-                "Click Approve to start full amplitude + Silero VAD analysis."
+                "Click Approve to start full amplitude + Silero VAD analysis, "
+                "or Approve +10 min to analyze the next 10 minutes."
             )
-            self.approve_button.setEnabled(True)
-            self.approve_button.show()
+            self._show_approval_buttons()
             self._show_cached_vad_result()
             self.request_analysis_range(
                 start_sec=0.0,
@@ -187,7 +190,7 @@ class VADExpTab(TabInterface):
             )
         else:
             self.pending_approval = False
-            self.approve_button.hide()
+            self._hide_approval_buttons()
             self._show_cached_vad_result()
             self._start_audio_parse(auto_started=True)
 
@@ -195,8 +198,47 @@ class VADExpTab(TabInterface):
         if not self.current_file_path:
             return
         self.pending_approval = False
-        self.approve_button.setEnabled(False)
+        self._show_approval_buttons(enabled=False)
         self._start_audio_parse(auto_started=False)
+
+    def _on_approve_step_clicked(self):
+        if not self.current_file_path:
+            return
+        duration_sec = self.current_duration or 7200.0
+        cursor_sec = self._vad_covered_prefix_end()
+        if cursor_sec >= duration_sec - EPSILON:
+            self.pending_approval = False
+            self._hide_approval_buttons()
+            self.parse_status_label.setText("Silero VAD already covers the whole media.")
+            return
+
+        end_sec = min(cursor_sec + APPROVAL_STEP_SEC, duration_sec)
+        if end_sec >= duration_sec - EPSILON:
+            self.pending_approval = False
+        self._show_approval_buttons(enabled=False)
+        self.request_analysis_range(
+            start_sec=cursor_sec,
+            end_sec=end_sec,
+            include_amplitude=True,
+            include_vad=True,
+            auto_started=False,
+            keep_approval_visible=self.pending_approval,
+        )
+
+    def _vad_covered_prefix_end(self) -> float:
+        cached = self.vad_service.get_cached_result(self.current_file_path, SILERO_ENGINE_KEY)
+        if cached is None:
+            return 0.0
+        return _contiguous_prefix_end(cached.covered_ranges)
+
+    def _show_approval_buttons(self, enabled: bool = True):
+        for button in (self.approve_button, self.approve_step_button):
+            button.setEnabled(enabled)
+            button.show()
+
+    def _hide_approval_buttons(self):
+        self.approve_button.hide()
+        self.approve_step_button.hide()
 
     def _start_audio_parse(self, auto_started: bool):
         if not self.current_file_path:
@@ -225,6 +267,7 @@ class VADExpTab(TabInterface):
 
         if self.parse_thread and self.parse_thread.isRunning():
             self._stop_parse_thread()
+        self._finish_auto_slicing()
 
         start_sec = max(float(start_sec), 0.0)
         end_sec = min(float(end_sec), self.current_duration or 7200.0)
@@ -249,7 +292,7 @@ class VADExpTab(TabInterface):
             self.parse_status_label.setText(f"Approval received. Running {request_label}...")
 
         if not keep_approval_visible:
-            self.approve_button.hide()
+            self._hide_approval_buttons()
 
         self.parse_thread = AudioParseThread(
             generation=generation,
@@ -292,12 +335,21 @@ class VADExpTab(TabInterface):
             )
 
         processed_ranges = _merge_time_ranges([*self.processed_ranges, *analysis_output.processed_ranges])
+        request_context = self.current_request_context or {}
+        is_auto_slice = request_context.get("purpose") == "auto_slice"
+        if is_auto_slice:
+            # Auto Slice windows are merged straight into the shared store, so they stay processed on cancel.
+            self.processed_ranges = processed_ranges
         self.timeline_panel.set_processing_state(
             processed_ranges=processed_ranges,
             active_ranges=analysis_output.active_ranges,
         )
         if analysis_output.status_message:
             self.parse_status_label.setText(analysis_output.status_message)
+
+        row = request_context.get("row")
+        if is_auto_slice and analysis_output.confirmed_cut_sec is not None and row is self.active_auto_row:
+            row.add_confirmed_cut(analysis_output.confirmed_cut_sec)
 
     def _on_parse_success(self, generation: int, analysis_output):
         if generation != self.parse_generation:
@@ -343,12 +395,29 @@ class VADExpTab(TabInterface):
             f"{analysis_output.status_message}: {strength_count} strength samples, {segment_count} speech segments"
         )
         if self.pending_approval and self.current_file_path:
-            self.approve_button.setEnabled(True)
-            self.approve_button.show()
+            self._show_approval_buttons()
         self.parse_thread = None
-        request_context = self.current_request_context
         self.current_request_context = None
-        self._handle_slice_probe_success(request_context, analysis_output)
+
+    def _on_auto_slice_success(self, generation: int, analysis_output):
+        if generation != self.parse_generation:
+            return
+
+        if analysis_output.vad_result is not None:
+            self.timeline_panel.set_method_vad_intervals(
+                SILERO_ENGINE_KEY,
+                self._build_vad_intervals(analysis_output.vad_result.speech_segments),
+            )
+        self.timeline_panel.set_processing_state(
+            processed_ranges=self.processed_ranges,
+            active_ranges=[],
+        )
+        self.parse_status_label.setText(analysis_output.status_message)
+        if self.pending_approval and self.current_file_path:
+            self._show_approval_buttons()
+        self._finish_auto_slicing()
+        self.parse_thread = None
+        self.current_request_context = None
 
     def _on_parse_failed(self, generation: int, error_message: str):
         if generation != self.parse_generation:
@@ -359,8 +428,7 @@ class VADExpTab(TabInterface):
         self.parse_status_label.setText(f"Amplitude/VAD analysis failed: {error_message}")
         if self.current_duration > APPROVAL_THRESHOLD_SEC:
             self.pending_approval = True
-            self.approve_button.setEnabled(True)
-            self.approve_button.show()
+            self._show_approval_buttons()
         self._finish_auto_slicing()
         self.current_request_context = None
         self.parse_thread = None
@@ -373,8 +441,7 @@ class VADExpTab(TabInterface):
         self.timeline_panel.set_audio_status_message("Analysis cancelled")
         self.parse_status_label.setText("Amplitude/VAD analysis cancelled")
         if self.pending_approval and self.current_file_path:
-            self.approve_button.setEnabled(True)
-            self.approve_button.show()
+            self._show_approval_buttons()
         self._finish_auto_slicing()
         self.current_request_context = None
         self.parse_thread = None
@@ -390,100 +457,64 @@ class VADExpTab(TabInterface):
         self.row_slice_presets[row.method_spec.method_key] = preset_label
         self.slicer_preferences.save_slice_length_preset(preset_label)
 
-    def _on_row_manual_cut_created(self, row, cut_sec: int):
-        self._schedule_countdown_jump(float(cut_sec))
-        if row.method_spec.method_key == SILERO_ENGINE_KEY:
-            self._request_slice_probe(row, float(cut_sec), auto_continue=False)
-
     def _on_row_auto_toggled(self, row, checked: bool):
         if checked:
-            if self.active_auto_row is not None and self.active_auto_row is not row:
-                self.active_auto_row.set_auto_running(False)
-            self.active_auto_row = row
-            self._request_slice_probe(row, row.latest_cut_sec(), auto_continue=True)
+            self._start_auto_slice(row)
             return
         if self.active_auto_row is row:
             self._finish_auto_slicing(stop_thread=True)
 
-    def _request_slice_probe(self, row, base_sec: float, auto_continue: bool):
+    def _start_auto_slice(self, row):
         if not self.current_file_path or row.method_spec.method_key != SILERO_ENGINE_KEY:
-            if auto_continue:
-                row.set_auto_running(False)
+            row.set_auto_running(False)
             return
 
+        duration_sec = self.current_duration or 7200.0
         preset_label = self.row_slice_presets.get(row.method_spec.method_key, "~10min")
         preset = get_slice_length_preset(preset_label)
-        probe_range = build_probe_range(base_sec, self.current_duration or 1.0, preset)
-        self.request_analysis_range(
-            start_sec=probe_range.start_sec,
-            end_sec=probe_range.end_sec,
-            include_amplitude=True,
-            include_vad=True,
-            auto_started=True,
-            keep_approval_visible=self.pending_approval,
-            request_context={
-                "purpose": "slice_probe",
-                "row": row,
-                "base_sec": float(base_sec),
-                "preset_label": preset_label,
-                "auto_continue": bool(auto_continue),
-            },
+        probe_plan = build_auto_slice_probe_plan(row.latest_cut_sec(), duration_sec, preset)
+        if not probe_plan:
+            row.set_auto_running(False)
+            show_flying_message(self, "Less than one slice remains after the latest cut. Nothing to auto slice.")
+            return
+
+        self._stop_parse_thread()
+        if self.active_auto_row is not None and self.active_auto_row is not row:
+            self.active_auto_row.set_auto_running(False)
+        self.active_auto_row = row
+
+        self.parse_generation += 1
+        generation = self.parse_generation
+        self.current_request_range = None
+        self.current_request_context = {"purpose": "auto_slice", "row": row, "generation": generation}
+
+        worker_count = min(self.auto_slice_workers, len(probe_plan))
+        self.timeline_panel.set_audio_status_message("Running Auto Slice probes...")
+        self.timeline_panel.set_processing_state(processed_ranges=self.processed_ranges, active_ranges=[])
+        self.parse_status_label.setText(
+            f"Auto Slice ({preset_label}): probing {len(probe_plan)} windows with {worker_count} workers..."
         )
+        if not self.pending_approval:
+            self._hide_approval_buttons()
 
-    def _handle_slice_probe_success(self, request_context: dict | None, analysis_output):
-        if not request_context or request_context.get("purpose") != "slice_probe":
-            return
-        if request_context.get("generation") != self.parse_generation:
-            return
-
-        row = request_context.get("row")
-        if row is None:
-            return
-
-        preset = get_slice_length_preset(request_context.get("preset_label", "~10min"))
-        speech_segments = []
-        if analysis_output.vad_result is not None:
-            speech_segments = analysis_output.vad_result.speech_segments
-
-        cut_sec = choose_auto_cut_point(
-            base_sec=request_context.get("base_sec", 0.0),
-            duration_sec=self.current_duration or 1.0,
+        self.parse_thread = AutoSliceProbeThread(
+            generation=generation,
+            media_path=self.current_file_path,
+            duration_sec=duration_sec,
+            probe_plan=probe_plan,
             preset=preset,
-            speech_segments=speech_segments,
-            strength_patch=analysis_output.amplitude_patch,
+            max_workers=self.auto_slice_workers,
+            engine_factory=SileroVadEngine,
+            service=self.vad_service,
+            engine_key=SILERO_ENGINE_KEY,
+            parent=self,
         )
-        snapped_cut = row.add_confirmed_cut(cut_sec)
-        self.timeline_panel.controller.center_on_time(float(snapped_cut))
-
-        if not request_context.get("auto_continue"):
-            return
-
-        if self.active_auto_row is not row:
-            return
-        if float(snapped_cut) >= (self.current_duration or 0.0) - 1.0:
-            self._finish_auto_slicing()
-            return
-        if float(snapped_cut) <= float(request_context.get("base_sec", 0.0)) + 1.0:
-            self._finish_auto_slicing()
-            return
-
-        self._schedule_countdown_jump(
-            float(snapped_cut),
-            on_finished=lambda: self._request_slice_probe(row, float(snapped_cut), auto_continue=True),
-        )
-
-    def _schedule_countdown_jump(self, time_sec: float, on_finished=None):
-        self.navigation_generation += 1
-        generation = self.navigation_generation
-
-        def finish():
-            if generation != self.navigation_generation:
-                return
-            self.timeline_panel.controller.center_on_time(float(time_sec))
-            if on_finished is not None:
-                on_finished()
-
-        show_countdown_message(self, 3, on_finished=finish, anchor="upper-middle")
+        self.parse_thread.partial_update.connect(self._on_partial_update)
+        self.parse_thread.success.connect(self._on_auto_slice_success)
+        self.parse_thread.failed.connect(self._on_parse_failed)
+        self.parse_thread.cancelled.connect(self._on_parse_cancelled)
+        self.parse_thread.finished.connect(self.parse_thread.deleteLater)
+        self.parse_thread.start()
 
     def _finish_auto_slicing(self, stop_thread: bool = False):
         if stop_thread:
@@ -623,6 +654,15 @@ class VADExpTab(TabInterface):
                 border: 1px solid #e0e0e0;
             }
         """
+
+
+def _contiguous_prefix_end(ranges: list[VadTimeRange]) -> float:
+    cursor = 0.0
+    for time_range in sorted(ranges, key=lambda item: (item.start_sec, item.end_sec)):
+        if time_range.start_sec > cursor + EPSILON:
+            break
+        cursor = max(cursor, time_range.end_sec)
+    return cursor
 
 
 def _merge_time_ranges(ranges: list[VadTimeRange]) -> list[VadTimeRange]:
