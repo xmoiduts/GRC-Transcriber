@@ -345,6 +345,7 @@ tasks:
     # Internal chunk size for long parallel VAD analysis; auto-slicer slice length is stored separately.
     slice_minutes: 2
     parallel_min_duration_seconds: 900
+    auto_slice_parallel_workers: 4  # Auto Slice probe windows only
   sentence-builder:
     merge_overlaps:
       default-thinking-level: auto

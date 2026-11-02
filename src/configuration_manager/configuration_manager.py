@@ -104,4 +104,5 @@ class ConfigManager:
         config.setdefault('parallel_workers', 4)
         config.setdefault('slice_minutes', 2)
         config.setdefault('parallel_min_duration_seconds', 900)
+        config.setdefault('auto_slice_parallel_workers', config['parallel_workers'])
         return config
