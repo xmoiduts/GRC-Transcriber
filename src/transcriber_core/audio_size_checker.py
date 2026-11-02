@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -34,6 +35,12 @@ class ProbeInfo:
     file_ext: str
     bitrate_reliable: bool
     can_copy_codec: bool
+    # "stream" | "stream_tag" | "packets" | "container"
+    bitrate_source: str = "stream"
+
+
+_probe_cache: Dict[Tuple[str, int, int], ProbeInfo] = {}
+_probe_cache_lock = threading.Lock()
 
 
 def load_limits_from_config(task_config: Optional[Dict[str, Any]] = None) -> Tuple[int, int, int]:
@@ -50,10 +57,36 @@ def load_limits_from_config(task_config: Optional[Dict[str, Any]] = None) -> Tup
 
 
 def probe_info_from_file(file_path: str) -> ProbeInfo:
-    """Probe once for the whole file; reuse across slices."""
+    """Probe once per file version; shared by Time Slicer and Transcription New."""
+    path = Path(file_path).resolve()
+    stat = path.stat()
+    key = (str(path), stat.st_mtime_ns, stat.st_size)
+    with _probe_cache_lock:
+        cached = _probe_cache.get(key)
+        if cached is None:
+            cached = _probe_uncached(path)
+            _probe_cache[key] = cached
+        return cached
+
+
+def invalidate_probe_cache(file_path: str) -> None:
+    path = str(Path(file_path).resolve())
+    with _probe_cache_lock:
+        for key in [k for k in _probe_cache if k[0] == path]:
+            del _probe_cache[key]
+
+
+def _stream_tag_bitrate(audio_stream: Dict[str, Any]) -> int:
+    # mkvmerge writes per-track statistics tags such as BPS / BPS-eng
+    for name, value in (audio_stream.get("tags") or {}).items():
+        if name.upper().split("-")[0] == "BPS" and str(value).strip().isdigit():
+            return int(value)
+    return 0
+
+
+def _probe_uncached(path: Path) -> ProbeInfo:
     import ffmpeg
 
-    path = Path(file_path)
     probe = ffmpeg.probe(str(path))
 
     try:
@@ -77,24 +110,31 @@ def probe_info_from_file(file_path: str) -> ProbeInfo:
     codec_name = (audio_stream.get("codec_name") or "").lower()
     file_ext = path.suffix.lower()
 
-    raw_bitrate = int(audio_stream.get("bit_rate") or 0)
-    bitrate_reliable = raw_bitrate > 0
-
-    audio_bitrate = raw_bitrate
+    bitrate_source = "stream"
+    audio_bitrate = int(audio_stream.get("bit_rate") or 0)
     if audio_bitrate == 0:
-        if codec_name == "opus":
-            audio_bitrate = 128000
-        if audio_bitrate == 0:
-            try:
-                audio_bitrate = int(probe["format"]["bit_rate"])
-            except (KeyError, ValueError, TypeError):
-                pass
+        bitrate_source = "stream_tag"
+        audio_bitrate = _stream_tag_bitrate(audio_stream)
+    if audio_bitrate == 0 and duration > 0:
+        bitrate_source = "packets"
+        try:
+            audio_bitrate = int(_measure_packet_bytes(str(path)) * 8 / duration)
+        except Exception:
+            audio_bitrate = 0
+    if audio_bitrate == 0:
+        # Container bitrate includes video: an upper bound, not the audio rate
+        bitrate_source = "container"
+        try:
+            audio_bitrate = int(probe["format"]["bit_rate"])
+        except (KeyError, ValueError, TypeError):
+            pass
     if audio_bitrate == 0:
         raise ValueError("Could not determine audio bit rate")
+    bitrate_reliable = bitrate_source != "container"
 
     can_copy_codec = (
         (file_ext == ".mp3" and codec_name == "mp3")
-        or (file_ext in [".m4a", ".mp4"] and codec_name == "aac")
+        or (file_ext in [".m4a", ".mp4", ".mkv"] and codec_name == "aac")
         or (file_ext == ".webm" and codec_name == "opus")
     )
 
@@ -105,6 +145,7 @@ def probe_info_from_file(file_path: str) -> ProbeInfo:
         file_ext=file_ext,
         bitrate_reliable=bitrate_reliable,
         can_copy_codec=can_copy_codec,
+        bitrate_source=bitrate_source,
     )
 
 
@@ -121,10 +162,10 @@ def _copy_output_format(codec_name: str, file_ext: str) -> Optional[str]:
     return None
 
 
-def _measure_packet_bytes(input_file: str, start: float, duration: float) -> int:
-    """Sum demux packet sizes for audio stream in [start, start+duration)."""
-    # ffprobe -read_intervals START%+DURATION
-    interval = f"{start}%+{duration}"
+def _measure_packet_bytes(
+    input_file: str, start: Optional[float] = None, duration: Optional[float] = None
+) -> int:
+    """Sum demux packet sizes for audio stream in [start, start+duration), or the whole file."""
     cmd = [
         "ffprobe",
         "-v",
@@ -135,10 +176,11 @@ def _measure_packet_bytes(input_file: str, start: float, duration: float) -> int
         "packet=size",
         "-of",
         "csv=p=0",
-        "-read_intervals",
-        interval,
-        str(input_file),
     ]
+    if start is not None and duration is not None:
+        # ffprobe -read_intervals START%+DURATION
+        cmd += ["-read_intervals", f"{start}%+{duration}"]
+    cmd.append(str(input_file))
     result = subprocess.run(
         cmd,
         capture_output=True,

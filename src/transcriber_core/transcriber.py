@@ -388,7 +388,7 @@ class WhisperTranscriber:
                 if output_ext in copyable:
                     # Prefer copy even when remuxing into a matching audio-only container
                     if input_ext == output_ext or (
-                        input_ext in [".mp4", ".m4a"] and output_ext == ".m4a"
+                        input_ext in [".mp4", ".m4a", ".mkv"] and output_ext == ".m4a"
                     ) or (input_ext == ".webm" and output_ext == ".webm"):
                         output_options["acodec"] = "copy"
 
