@@ -1,271 +1,1022 @@
-from PyQt5.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, 
-                            QPushButton, QFileDialog, QTextEdit, QProgressBar,
-                            QComboBox)
-from PyQt5.QtCore import QTimer, QThread, pyqtSignal
+# AI-Assisted Development Note:
+# To prevent Windows MAX_PATH (260 character) errors, this module must adhere to the following rule:
+#
+# DO NOT construct file paths for writing to disk within this file.
+#
+# All file-writing operations related to transcription results are delegated to the
+# `WhisperTranscriber` class, which implements environment-aware path shortening.
+# This GUI module receives the final, safe, absolute path of the result directory
+# via the `transcription_finished` signal and stores it in `self.last_result_dir`.
+#
+# Any new feature requiring access to result files MUST use the path from
+# `self.last_result_dir` and MUST NOT attempt to guess or reconstruct the path
+# from the original media filename.
+
+from PyQt5.QtWidgets import (
+    QWidget,
+    QHBoxLayout,
+    QVBoxLayout,
+    QLabel,
+    QPushButton,
+    QComboBox,
+    QMenu,
+    QAction,
+    QLineEdit,
+    QFormLayout,
+    QDialog,
+    QDialogButtonBox,
+    QProgressBar,
+)
+from PyQt5.QtCore import QThread, pyqtSignal, Qt, QEvent
 from .tab_interface import TabInterface
 from .segment_bar import SegmentBar
-from src.time_slicer.time_slicer import get_time_slices
+from .slice_manager import SliceManager, SliceStatus
+from .grouped_log_view import GroupedLogView, MAIN_TAB_INDEX
 from src.transcriber_core.transcriber import WhisperTranscriber
+from src.transcriber_core.audio_size_checker import (
+    check_slice,
+    probe_info_from_file,
+    load_limits_from_config,
+    SliceAudioDecision,
+)
 from .flying_message import show_flying_message
 from .util.add_zero_wide_char_to_str import add_zero_wide_char_to_str
+from .styles.style_manager import get_dropdown_stylesheet
+import os
+import sys
+import subprocess
+import time
+import threading
+import concurrent.futures
+from typing import Optional, Any
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent=None, concurrency=4, delay=15, transcode_workers=None):
+        super().__init__(parent)
+        self.setWindowTitle("Transcription Settings")
+        self.setModal(True)
+
+        layout = QFormLayout()
+
+        self.concurrency_input = QLineEdit(str(concurrency))
+        self.delay_input = QLineEdit(str(delay))
+        default_tw = (
+            transcode_workers
+            if transcode_workers is not None
+            else max(1, (os.cpu_count() or 4) // 4)
+        )
+        self.transcode_workers_input = QLineEdit(str(default_tw))
+
+        layout.addRow("API Concurrency:", self.concurrency_input)
+        layout.addRow("Delay between API calls (seconds):", self.delay_input)
+        layout.addRow("Transcode workers:", self.transcode_workers_input)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+
+        main_layout = QVBoxLayout()
+        main_layout.addLayout(layout)
+        main_layout.addWidget(buttons)
+        self.setLayout(main_layout)
+
+    def get_values(self):
+        try:
+            concurrency = int(self.concurrency_input.text())
+            delay = int(self.delay_input.text())
+            tw = int(self.transcode_workers_input.text())
+            return concurrency, delay, tw
+        except ValueError:
+            return None, None, None
+
+
+class AudioSizeCheckThread(QThread):
+    """Background per-slice audio size check."""
+
+    progress_signal = pyqtSignal(int, int)  # done, total
+    decision_signal = pyqtSignal(int, object)  # slice_index, SliceAudioDecision
+    finished_signal = pyqtSignal(str)  # summary message
+    log_signal = pyqtSignal(str)  # main-tab messages
+    warning_signal = pyqtSignal(bool)  # True if any exceeds_hard_after_transcode
+
+    def __init__(
+        self,
+        file_path,
+        slice_manager: SliceManager,
+        soft_limit,
+        hard_limit,
+        min_bitrate,
+        perturbation_enabled: bool,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.file_path = file_path
+        self.slice_manager = slice_manager
+        self.soft_limit = soft_limit
+        self.hard_limit = hard_limit
+        self.min_bitrate = min_bitrate
+        self.perturbation_enabled = perturbation_enabled
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        total = self.slice_manager.get_slice_count()
+        if total == 0 or not self.file_path:
+            self.finished_signal.emit("No slices to check")
+            return
+
+        try:
+            probe_info = probe_info_from_file(self.file_path)
+        except Exception as e:
+            self.log_signal.emit(f"Probe failed: {e}. Falling back to copy for all slices.")
+            for i in range(total):
+                if self._stop:
+                    break
+                slice_info = self.slice_manager.get_slice(i)
+                decision = SliceAudioDecision(
+                    mode="copy",
+                    output_format=None,
+                    target_bitrate=128000,
+                    estimated_size=0,
+                    error=str(e),
+                )
+                self.decision_signal.emit(i, decision)
+                self.progress_signal.emit(i + 1, total)
+            self.warning_signal.emit(False)
+            self.finished_signal.emit(f"Check failed (fallback copy): {e}")
+            return
+
+        copy_n = 0
+        transcode_n = 0
+        err_n = 0
+        warn = False
+
+        for i in range(total):
+            if self._stop:
+                break
+            slice_info = self.slice_manager.get_slice(i)
+            if slice_info is None:
+                continue
+            try:
+                decision = check_slice(
+                    self.file_path,
+                    slice_info.actual_start,
+                    slice_info.duration,
+                    probe_info,
+                    perturbation=self.perturbation_enabled,
+                    soft_limit_bytes=self.soft_limit,
+                    hard_limit_bytes=self.hard_limit,
+                    min_transcode_bitrate=self.min_bitrate,
+                )
+            except Exception as e:
+                decision = SliceAudioDecision(
+                    mode="copy",
+                    output_format=None,
+                    target_bitrate=probe_info.audio_bitrate,
+                    estimated_size=0,
+                    error=str(e),
+                )
+                self.log_signal.emit(f"Slice #{i} size check error: {e} (fallback copy)")
+
+            if decision.error:
+                err_n += 1
+                self.log_signal.emit(
+                    f"Slice #{i} check error: {decision.error} (fallback {decision.mode})"
+                )
+            if decision.mode == "copy":
+                copy_n += 1
+            else:
+                transcode_n += 1
+            if decision.exceeds_hard_after_transcode:
+                warn = True
+                self.log_signal.emit(
+                    f"WARNING: Slice #{i} may still exceed hard limit after transcode "
+                    f"({slice_info.duration:.0f}s @ {decision.target_bitrate/1000:.0f}kbps)"
+                )
+
+            self.decision_signal.emit(i, decision)
+            self.progress_signal.emit(i + 1, total)
+
+        summary = f"Audio size check done: {copy_n} copy / {transcode_n} transcode"
+        if err_n:
+            summary += f" ({err_n} errors, fallback applied)"
+        self.warning_signal.emit(warn)
+        self.finished_signal.emit(summary)
+
+
 class TranscriptionNewTab(TabInterface):
     def __init__(self):
         super().__init__("Transcription New")
         self.transcriber = WhisperTranscriber()
         self.config = self._load_config()
+        self.concurrency = 4
+        self.api_delay = 30
+        self.transcode_workers = max(1, (os.cpu_count() or 4) // 4)
+        self.perturbation_seed = None
+        self.preserve_audio_clips = False
+        self.dry_run = False
         self.init_ui()
         self.file_path = None
         self.duration = None
         self.slices = None
-        self.log_queue = []
+        self.needs_transcoding = False  # legacy global hint from slicer
+        self.target_bitrate = 128000
+        self.output_format = None
+        self.last_result_dir = None
+        self.transcription_in_progress = False
+        self._check_thread = None
+
+        soft, hard, min_br = load_limits_from_config(
+            (self.config or {}).get("tasks", {}).get("transcription", {})
+        )
+        self.soft_limit = soft
+        self.hard_limit = hard
+        self.min_transcode_bitrate = min_br
 
     def _load_config(self):
         try:
-            with open('config.yaml', 'r') as f:
+            with open("config.yaml", "r") as f:
                 import yaml
+
                 return yaml.safe_load(f)
         except Exception as e:
             print(f"Error loading config: {e}")
             return {}
-        
+
     def _update_model_selector(self):
         self.model_selector.clear()
         self.model_selector.setEnabled(False)
 
         try:
-            transcription_config = self.config.get('tasks', {})\
-                .get('transcription', {})
-            if not transcription_config or 'models' not in transcription_config:
+            transcription_config = self.config.get("tasks", {}).get("transcription", {})
+            if not transcription_config or "models" not in transcription_config:
                 self.model_selector.addItem("---not configured---")
                 self.model_selector.setEnabled(False)
                 return
-            models = transcription_config.get('models', {})
+            models = transcription_config.get("models", {})
             for model_name in models:
-                self.model_selector.addItem(model_name) 
-            self.model_selector.setEnabled(True)           
+                self.model_selector.addItem(model_name)
+            self.model_selector.setEnabled(True)
         except (AttributeError, TypeError):
             self.model_selector.addItem("---not configured---")
             return
-            
-
 
     def _on_model_changed(self, selected_model):
-        #if not self.provider_selector: return
         self.provider_selector.clear()
-        
+
         if selected_model in ["---not configured---", ""]:
             self.provider_selector.addItem("---invalid model---")
             self.provider_selector.setEnabled(False)
             return
-            
-        # Get providers for selected model
-        model_providers = self.config.get('api', {}).get('models', {})\
-            .get(selected_model, {}).get('providers', {})
-        
+
+        model_providers = (
+            self.config.get("api", {})
+            .get("models", {})
+            .get(selected_model, {})
+            .get("providers", {})
+        )
+
         if not model_providers:
             self.provider_selector.addItem("---invalid model---")
             self.provider_selector.setEnabled(False)
             return
-            
+
         self.provider_selector.setEnabled(True)
         for provider in model_providers:
             self.provider_selector.addItem(provider)
 
     def init_ui(self):
-        # Main vertical layout
         layout = QVBoxLayout()
-        
-        # Top section for file info and segment bar
+
         top_section = QVBoxLayout()
         self.file_info_label = QLabel("No file selected")
         self.file_info_label.setWordWrap(True)
         top_section.addWidget(self.file_info_label)
         self.segment_bar = SegmentBar(mode="transcription")
+        self.segment_bar.perturbation_changed.connect(self.set_perturbation_seed)
         top_section.addWidget(self.segment_bar)
-        
-        # Progress section
+
+        self.check_status_label = QLabel("")
+        self.check_status_label.setWordWrap(True)
+        self.check_status_label.setStyleSheet("color: #555555;")
+        top_section.addWidget(self.check_status_label)
+
+        # Keep segment bar colors / log tabs in sync
+        self.segment_bar.slice_manager.slice_status_changed.connect(
+            self._on_slice_status_for_logs
+        )
+        self.segment_bar.slice_manager.slice_progress_changed.connect(
+            self._on_slice_progress_for_logs
+        )
+
         progress_section = QVBoxLayout()
         self.progress_bar = QProgressBar()
-        self.progress_bar.hide()  # Initially hidden
+        self.progress_bar.hide()
         progress_section.addWidget(self.progress_bar)
-        
-        # Middle section for log
+
         middle_section = QVBoxLayout()
-        self.log_display = QTextEdit()
-        self.log_display.setReadOnly(True)
-        middle_section.addWidget(self.log_display)
-        
-        # Bottom section for buttons
+        self.log_view = GroupedLogView()
+        middle_section.addWidget(self.log_view)
+
+        # External tool button bar (shown when transcription starts)
+        self.tool_bar = QHBoxLayout()
+        self.open_dir_btn = QPushButton("Open Result Dir")
+        self.open_vscode_btn = QPushButton("Open in VSCode")
+        self.open_cursor_btn = QPushButton("Open in Cursor")
+        for btn in (self.open_dir_btn, self.open_vscode_btn, self.open_cursor_btn):
+            btn.hide()
+            self.tool_bar.addWidget(btn)
+        self.tool_bar.addStretch()
+        self.open_dir_btn.clicked.connect(self.open_result_directory)
+        self.open_vscode_btn.clicked.connect(self.open_in_vscode)
+        self.open_cursor_btn.clicked.connect(self.open_in_cursor)
+
         bottom_section = QHBoxLayout()
-        #   Model's provider Selection | dropdown menu
         provider_label = QLabel("Provider:")
         self.provider_selector = QComboBox()
+        self.provider_selector.setStyleSheet(get_dropdown_stylesheet())
         self.provider_selector.setEnabled(False)
-        #   Model Selection | dropdown menu
         model_label = QLabel("Model:")
         self.model_selector = QComboBox()
+        self.model_selector.setStyleSheet(get_dropdown_stylesheet())
         self.model_selector.currentTextChanged.connect(self._on_model_changed)
         self._update_model_selector()
-        #   Transcribe button
+
+        self.settings_button = QPushButton("⚙")
+        self.settings_button.setObjectName("settings_button")
+        self.settings_button.setFixedSize(32, 32)
+        self.settings_button.clicked.connect(self.show_settings_dialog)
+        self.settings_button.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.settings_button.customContextMenuRequested.connect(self.show_settings_menu)
+
         self.transcribe_button = QPushButton("Transcribe")
         self.transcribe_button.clicked.connect(self.start_transcription)
-        self.transcribe_button.setEnabled(False) # Disable initially
-        # Add to bottom section
-        bottom_section.addWidget(model_label)
+        self.transcribe_button.setEnabled(False)
+        self.transcribe_button.installEventFilter(self)
+
+        self.stop_button = QPushButton("⏹")
+        self.stop_button.setObjectName("stop_button")
+        self.stop_button.clicked.connect(self.stop_transcription)
+        self.stop_button.setEnabled(False)
+        self.stop_button.setFixedSize(32, 32)
+
         bottom_section.addStretch()
+        bottom_section.addWidget(model_label)
         bottom_section.addWidget(self.model_selector)
         bottom_section.addStretch()
         bottom_section.addWidget(provider_label)
-        bottom_section.addStretch()
         bottom_section.addWidget(self.provider_selector)
         bottom_section.addStretch()
+        bottom_section.addWidget(self.settings_button)
+        bottom_section.addWidget(self.stop_button)
         bottom_section.addWidget(self.transcribe_button)
-        
-        # Add all sections to main layout
+
         layout.addLayout(top_section)
         layout.addLayout(progress_section)
-        layout.addLayout(middle_section, stretch=1)  # Give log window stretch priority
+        layout.addLayout(middle_section, stretch=1)
+        layout.addLayout(self.tool_bar)
         layout.addLayout(bottom_section)
-
         self.setLayout(layout)
+
+    def _on_slice_status_for_logs(self, slice_index: int, status_value: str):
+        self.log_view.set_slice_status(slice_index, status_value)
+
+    def _on_slice_progress_for_logs(self, slice_index: int, pct: float):
+        self.log_view.set_slice_progress(slice_index, pct)
+
+    def eventFilter(self, obj, event):
+        if obj == self.transcribe_button:
+            if event.type() == QEvent.Enter and not self.transcription_in_progress:
+                self.mark_slices_for_transcription()
+            elif event.type() == QEvent.Leave and not self.transcription_in_progress:
+                self.segment_bar.clear_marked_slices()
+        return super().eventFilter(obj, event)
+
+    def mark_slices_for_transcription(self):
+        if not hasattr(self.segment_bar, "slice_manager"):
+            return
+        slice_manager = self.segment_bar.slice_manager
+        selected_slices = slice_manager.get_selected_slices()
+        if selected_slices:
+            self.segment_bar.set_marked_slices(selected_slices)
+        else:
+            self.segment_bar.set_marked_slices(slice_manager.get_transcribable_slices())
 
     def update_from_other_tab(self, data):
         self.file_path = data.get("file_path")
         self.duration = data.get("duration")
         self.slices = data.get("slices")
+        self.needs_transcoding = data.get("needs_transcoding", False)
+        self.target_bitrate = data.get("effective_bitrate", 128000)
+        self.output_format = data.get("output_format")
         if self.file_path and self.duration:
-            # Format file path to show only the last part if too long
-            file_name = self.file_path.split('/')[-1]  # Get just the filename
-            # Insert zero-width spaces at path separators for better wrapping
             display_path = add_zero_wide_char_to_str(self.file_path)
             self.file_info_label.setText(
-                f"File: {display_path} | Duration: {self.duration:.2f}s")
+                f"File: {display_path} | Duration: {self.duration:.2f}s"
+            )
             self.transcribe_button.setEnabled(True)
+            self.segment_bar.set_segments(
+                self.slices, self.needs_transcoding, self.target_bitrate
+            )
+            self._start_audio_size_check()
         else:
             self.file_info_label.setText("No file selected")
-            # Disable the button when no file is selected
-            self.transcribe_button.setEnabled(False)  
-        if self.file_path and self.duration:
-            self.segment_bar.set_segments(self.slices)
-        else:
+            self.transcribe_button.setEnabled(False)
             self.segment_bar.set_segments([])
+            self.check_status_label.setText("")
+
+    def replace_slices(self, file_path, duration, slices, needs_transcoding=None, target_bitrate=None):
+        """Replace the slice data; transcoding hints are kept unless given."""
+        self.file_path = file_path
+        self.duration = duration
+        self.slices = slices
+        if needs_transcoding is not None:
+            self.needs_transcoding = needs_transcoding
+        if target_bitrate is not None:
+            self.target_bitrate = target_bitrate
+        if self.file_path and self.duration:
+            display_path = add_zero_wide_char_to_str(self.file_path)
+            self.file_info_label.setText(
+                f"File: {display_path} | Duration: {self.duration:.2f}s"
+            )
+            self.transcribe_button.setEnabled(True)
+            self.segment_bar.set_segments(
+                self.slices,
+                self.needs_transcoding,
+                self.target_bitrate,
+            )
+            self._start_audio_size_check()
+        else:
+            self.file_info_label.setText("No file selected")
+            self.transcribe_button.setEnabled(False)
+            self.segment_bar.set_segments([])
+            self.check_status_label.setText("")
+
+    def _start_audio_size_check(self):
+        if self._check_thread and self._check_thread.isRunning():
+            self._check_thread.stop()
+            self._check_thread.wait(2000)
+
+        sm = self.segment_bar.slice_manager
+        sm.clear_decisions()
+
+        self.check_status_label.setStyleSheet("color: #555555;")
+        total = sm.get_slice_count()
+        self.check_status_label.setText(
+            f"Checking audio size to decide transcoding… (0/{total})"
+        )
+
+        self._check_thread = AudioSizeCheckThread(
+            self.file_path,
+            sm,
+            self.soft_limit,
+            self.hard_limit,
+            self.min_transcode_bitrate,
+            perturbation_enabled=self.perturbation_seed is not None,
+        )
+        self._check_thread.progress_signal.connect(self._on_check_progress)
+        self._check_thread.decision_signal.connect(self._on_check_decision)
+        self._check_thread.finished_signal.connect(self._on_check_finished)
+        self._check_thread.log_signal.connect(
+            lambda msg: self.log_view.append_log(MAIN_TAB_INDEX, msg)
+        )
+        self._check_thread.warning_signal.connect(self._on_check_warning)
+        self._check_thread.start()
+
+    def _on_check_progress(self, done, total):
+        self.check_status_label.setText(
+            f"Checking audio size to decide transcoding… ({done}/{total})"
+        )
+
+    def _on_check_decision(self, slice_index, decision):
+        self.segment_bar.slice_manager.set_audio_decision(slice_index, decision)
+
+    def _on_check_warning(self, warn: bool):
+        if warn:
+            self.check_status_label.setStyleSheet("color: #FFA500; font-weight: bold;")
+
+    def _on_check_finished(self, summary: str):
+        # If warning style already set, keep it; else note-level
+        if "color: #FFA500" not in self.check_status_label.styleSheet():
+            self.check_status_label.setStyleSheet("color: #555555;")
+        self.check_status_label.setText(summary)
+        self.log_view.append_log(MAIN_TAB_INDEX, summary)
 
     def start_transcription(self):
-        slices = self.segment_bar.segments
-        segment_offsets = self.segment_bar.segment_start_offsets
-        assert len(slices) == len(segment_offsets)
-        if not self.file_path or not self.duration or not slices:
+        if not self.file_path or not self.duration or not self.slices:
             show_flying_message(self, "Missing required information")
+            return
+
+        slice_manager = self.segment_bar.slice_manager
+        selected_slices = slice_manager.get_selected_slices()
+
+        if selected_slices:
+            slices_to_transcribe = selected_slices
+        else:
+            slices_to_transcribe = slice_manager.get_transcribable_slices()
+
+        if not slices_to_transcribe:
+            show_flying_message(self, "No slices available for transcription")
             return
 
         try:
             selected_model = self.model_selector.currentText()
             selected_provider = self.provider_selector.currentText()
-            if selected_model in ["---not configured---"] or \
-                selected_provider in ["---invalid model---"]:
-                    show_flying_message(self, "Invalid model or provider selection")
-                    return
-            assert self.transcriber.set_model_and_provider(selected_model, selected_provider) is True
+            if selected_model in ["---not configured---"] or selected_provider in [
+                "---invalid model---"
+            ]:
+                show_flying_message(self, "Invalid model or provider selection")
+                return
+            assert (
+                self.transcriber.set_model_and_provider(
+                    selected_model, selected_provider
+                )
+                is True
+            )
 
             self.transcribe_button.setEnabled(False)
+            self.transcription_in_progress = True
             self.progress_bar.setValue(0)
             self.progress_bar.show()
-            self.log_display.clear()
-            
-            # Initialize segment statuses
-            self.segment_bar.set_segment_status({i: "pending" for i in range(len(slices))})
+            self.log_view.clear_for_new_run()
 
-            # Create and start the transcription thread
-            self.transcription_thread = TranscriptionThread(
-                self.transcriber, 
-                self.file_path, 
-                slices,
-                segment_offsets
+            self.segment_bar.set_marked_slices(slices_to_transcribe)
+
+            for slice_idx in slices_to_transcribe:
+                slice_manager.set_slice_status(slice_idx, SliceStatus.SELECTED)
+                s = slice_manager.get_slice(slice_idx)
+                if s:
+                    self.log_view.ensure_slice_tab(
+                        slice_idx, s.start_time, s.duration
+                    )
+
+            # Show tool bar immediately with precomputed result dir
+            self.last_result_dir = self.transcriber.get_result_dir_for(self.file_path)
+            for btn in (self.open_dir_btn, self.open_vscode_btn, self.open_cursor_btn):
+                btn.show()
+
+            all_slices, all_offsets = slice_manager.get_legacy_format()
+            slices_for_transcription = [
+                (all_slices[i], all_offsets[i]) for i in slices_to_transcribe
+            ]
+
+            self.log_view.append_log(
+                MAIN_TAB_INDEX,
+                f"Starting transcription: {len(slices_to_transcribe)} slices, "
+                f"API concurrency={self.concurrency}, "
+                f"transcode workers={self.transcode_workers}, "
+                f"api_delay={self.api_delay}s",
             )
-            self.transcription_thread.log_signal.connect(self.update_log)
+
+            self.transcription_thread = TranscriptionThread(
+                self.transcriber,
+                self.file_path,
+                slices_for_transcription,
+                slices_to_transcribe,
+                slice_manager,
+                self.concurrency,
+                self.api_delay,
+                self.transcode_workers,
+                self.perturbation_seed,
+                self.preserve_audio_clips,
+                self.dry_run,
+            )
+            self.transcription_thread.log_signal.connect(self._on_thread_log)
             self.transcription_thread.finished_signal.connect(self.transcription_finished)
             self.transcription_thread.progress_signal.connect(self.progress_bar.setValue)
-            self.transcription_thread.segment_status_signal.connect(self.update_segment_status)
             self.transcription_thread.start()
+
+            self.stop_button.setEnabled(True)
 
         except Exception as e:
             import traceback
-            error_message = f"Error during transcription: {str(e)}\n\nCall Stack:\n{traceback.format_exc()}"
-            self.log_display.append(error_message)
+
+            error_message = (
+                f"Error during transcription: {str(e)}\n\n"
+                f"Call Stack:\n{traceback.format_exc()}"
+            )
+            self.log_view.append_log(MAIN_TAB_INDEX, error_message)
             self.transcribe_button.setEnabled(True)
+            self.transcription_in_progress = False
 
-    def update_segment_status(self, segment_index, status):
-        """Update the status of a specific segment in the segment bar"""
-        current_statuses = self.segment_bar.segment_status.copy()
-        current_statuses[segment_index] = status
-        self.segment_bar.set_segment_status(current_statuses)
+    def _on_thread_log(self, slice_index: int, message: str):
+        self.log_view.append_log(slice_index, message)
 
-    def log_callback(self, message):
-        self.log_queue.append(message)
+    def open_result_directory(self):
+        result_dir = self._get_result_directory()
+        if not result_dir:
+            return
+        try:
+            if sys.platform == "win32":
+                os.startfile(result_dir)
+            else:
+                subprocess.Popen(["xdg-open", result_dir])
+        except Exception as e:
+            self.log_view.append_log(MAIN_TAB_INDEX, f"Error opening directory: {e}")
 
-    def update_log(self, message):
-        self.log_display.append(message)
-        self.log_display.verticalScrollBar().setValue(
-            self.log_display.verticalScrollBar().maximum()
+    def open_in_vscode(self):
+        result_dir = self._get_result_directory()
+        if not result_dir:
+            return
+        try:
+            subprocess.run(
+                ["code", "."],
+                cwd=result_dir,
+                check=True,
+                shell=True,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            self.log_view.append_log(MAIN_TAB_INDEX, "VSCode not found in system PATH")
+        except Exception as e:
+            self.log_view.append_log(MAIN_TAB_INDEX, f"Error opening VSCode: {e}")
+
+    def open_in_cursor(self):
+        result_dir = self._get_result_directory()
+        if not result_dir:
+            return
+        try:
+            subprocess.run(
+                ["cursor", "."],
+                cwd=result_dir,
+                check=True,
+                shell=True,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError:
+            self.log_view.append_log(MAIN_TAB_INDEX, "Cursor not found in system PATH")
+        except Exception as e:
+            self.log_view.append_log(MAIN_TAB_INDEX, f"Error opening Cursor: {e}")
+
+    def _get_result_directory(self):
+        if not self.last_result_dir:
+            self.log_view.append_log(
+                MAIN_TAB_INDEX,
+                "Result directory not available. Please run a transcription first.",
+            )
+            return None
+        if not os.path.exists(self.last_result_dir):
+            self.log_view.append_log(
+                MAIN_TAB_INDEX, f"Directory not found: {self.last_result_dir}"
+            )
+            return None
+        return self.last_result_dir
+
+    def transcription_finished(self, success, result_dir=""):
+        if success and result_dir:
+            self.last_result_dir = result_dir
+            self.log_view.append_log(
+                MAIN_TAB_INDEX, "Transcription completed successfully"
+            )
+        else:
+            self.log_view.append_log(MAIN_TAB_INDEX, "Transcription failed or stopped")
+
+        self.transcribe_button.setEnabled(True)
+        self.transcription_in_progress = False
+        self.progress_bar.hide()
+        self.stop_button.setEnabled(False)
+        self.segment_bar.clear_marked_slices()
+
+    def stop_transcription(self):
+        if hasattr(self, "transcription_thread"):
+            self.transcription_thread.stop_requested = True
+            self.stop_button.setEnabled(False)
+            self.log_view.append_log(
+                MAIN_TAB_INDEX, "Stopping transcription after current work..."
+            )
+
+    def show_settings_dialog(self):
+        self.show_settings_menu(self.settings_button.rect().bottomLeft())
+
+    def show_settings_menu(self, position):
+        menu = QMenu(self)
+
+        concurrency_action = QAction(f"API Concurrency: {self.concurrency}", self)
+        delay_action = QAction(f"API Delay: {self.api_delay}s", self)
+        tw_action = QAction(f"Transcode workers: {self.transcode_workers}", self)
+
+        preserve_clips_action = QAction("Preserve cut audio clips", self)
+        preserve_clips_action.setCheckable(True)
+        preserve_clips_action.setChecked(self.preserve_audio_clips)
+
+        dry_run_action = QAction("Dry Run (Clip only)", self)
+        dry_run_action.setCheckable(True)
+        dry_run_action.setChecked(self.dry_run)
+        dry_run_action.setToolTip(
+            "Process audio clips without sending to transcription API"
         )
 
-    def transcription_finished(self, success):
-        if success:
-            self.log_display.append("Transcription completed successfully B")
+        concurrency_action.triggered.connect(lambda: self.edit_setting("concurrency"))
+        delay_action.triggered.connect(lambda: self.edit_setting("delay"))
+        tw_action.triggered.connect(lambda: self.edit_setting("transcode"))
+        preserve_clips_action.triggered.connect(
+            lambda: self.toggle_preserve_clips(preserve_clips_action.isChecked())
+        )
+        dry_run_action.triggered.connect(
+            lambda: self.toggle_dry_run(dry_run_action.isChecked())
+        )
+
+        menu.addAction(concurrency_action)
+        menu.addAction(delay_action)
+        menu.addAction(tw_action)
+        menu.addSeparator()
+        menu.addAction(preserve_clips_action)
+        menu.addAction(dry_run_action)
+
+        global_pos = self.settings_button.mapToGlobal(position)
+        menu.exec_(global_pos)
+
+    def edit_setting(self, setting_type):
+        dialog = SettingsDialog(
+            self, self.concurrency, self.api_delay, self.transcode_workers
+        )
+        if dialog.exec_() == QDialog.Accepted:
+            concurrency, delay, tw = dialog.get_values()
+            if concurrency is not None and delay is not None and tw is not None:
+                self.concurrency = max(1, concurrency)
+                self.api_delay = max(0, delay)
+                self.transcode_workers = max(1, tw)
+                show_flying_message(
+                    self,
+                    f"Settings: API={self.concurrency}, Delay={self.api_delay}s, "
+                    f"Transcode={self.transcode_workers}",
+                )
+
+    def toggle_preserve_clips(self, checked):
+        self.preserve_audio_clips = checked
+        status = "enabled" if checked else "disabled"
+        show_flying_message(self, f"Preserve audio clips {status}")
+
+    def toggle_dry_run(self, checked):
+        self.dry_run = checked
+        status = "enabled" if checked else "disabled"
+        show_flying_message(self, f"Dry run {status}")
+
+    def set_perturbation_seed(self, seed):
+        self.perturbation_seed = seed
+        if seed is not None:
+            show_flying_message(self, f"Perturbation enabled with seed: {seed:04x}")
         else:
-            self.log_display.append("Transcription failed")
-        self.transcribe_button.setEnabled(True)
-        self.progress_bar.hide()
+            show_flying_message(self, "Perturbation disabled")
+        # Re-check when perturbation toggles (affects copy vs transcode)
+        if self.file_path and self.slices:
+            self._start_audio_size_check()
+
 
 class TranscriptionThread(QThread):
-    log_signal = pyqtSignal(str)
-    finished_signal = pyqtSignal(bool)
+    log_signal = pyqtSignal(int, str)  # slice_index (-1=Main), message
+    finished_signal = pyqtSignal(bool, str)
     progress_signal = pyqtSignal(int)
-    segment_status_signal = pyqtSignal(int, str)  # New signal for segment status updates
 
-    def __init__(self, transcriber, file_path, slices, actual_starts):
+    def __init__(
+        self,
+        transcriber,
+        file_path,
+        slices_with_offsets,
+        slice_indices,
+        slice_manager,
+        concurrency,
+        api_delay,
+        transcode_workers,
+        perturbation_seed=None,
+        preserve_audio_clips=False,
+        dry_run=False,
+    ):
         super().__init__()
         self.transcriber = transcriber
         self.file_path = file_path
-        self.slices = slices # list of (start: int?, duration: int?)
-        self.actual_starts = actual_starts # list of int, len == slices
-        assert len(self.slices) == len(self.actual_starts)
+        self.slices_with_offsets = slices_with_offsets
+        self.slice_indices = slice_indices
+        self.slice_manager = slice_manager
+        self.concurrency = concurrency
+        self.api_delay = api_delay
+        self.transcode_workers = max(1, transcode_workers)
+        self.perturbation_seed = perturbation_seed
+        self.preserve_audio_clips = preserve_audio_clips
+        self.dry_run = dry_run
+        self.stop_requested = False
+
+        self.completed_slices = 0
+        self.total_slices = len(slices_with_offsets)
+        self.lock = threading.Lock()
+        self.last_successful_result_dir = None
+        self._fail_event = threading.Event()
+
+    def _emit_progress(self):
+        with self.lock:
+            self.completed_slices += 1
+            progress = int((self.completed_slices / max(self.total_slices, 1)) * 100)
+            self.progress_signal.emit(progress)
+
+    def _wait_decision(self, slice_index: int) -> Optional[Any]:
+        """Wait until audio decision is ready. Returns decision or None if stopped."""
+        slice_info = self.slice_manager.get_slice(slice_index)
+        if slice_info is None:
+            return None
+        while not slice_info.decision_ready.wait(timeout=0.2):
+            if self.stop_requested or self._fail_event.is_set():
+                return None
+        return slice_info.audio_decision
 
     def run(self):
         try:
-            total_slices = len(self.slices)
-            for i, (slice_start, duration) in enumerate(self.slices):
-                self.segment_status_signal.emit(i, "in_progress")
-                self.log_signal.emit(f"\nProcessing segment {i+1}/{total_slices}")
-                actual_start = self.actual_starts[i]
-                self.log_signal.emit(f"Slice start: {slice_start}s,\
-                                      Actual start: {actual_start}s,\
-                                          Duration: {duration}s")
-                
-                result = self.transcriber.transcribe(
-                    input_file=self.file_path,
-                    display_start=slice_start,
-                    actual_start=actual_start,
-                    duration=int(duration),
-                    log_callback=self.log_signal.emit
-                )
-                
-                if result is None:
-                    self.segment_status_signal.emit(i, "error")
-                    self.log_signal.emit(f"Failed to transcribe segment {i+1}")
-                    self.finished_signal.emit(False)
-                    return
-                
-                self.segment_status_signal.emit(i, "completed")
-                progress = int(((i + 1) / total_slices) * 100)
-                self.progress_signal.emit(progress)
-
-                # TODO: apply rate control here
-                import time # delay 30 seconds before launching next transcribe request, for API throttling.
-                time.sleep(10)
-            
-            self.finished_signal.emit(True)
+            self._run_pipeline()
         except Exception as e:
-            self.segment_status_signal.emit(i, "error")
-            self.log_signal.emit(f"Error during transcription: {str(e)}")
-            self.finished_signal.emit(False)
+            self.log_signal.emit(MAIN_TAB_INDEX, f"Error during transcription: {e}")
+            self.finished_signal.emit(False, "")
+
+    def _run_pipeline(self):
+        api_futures = []
+        prepare_futures = []
+
+        def stop_flag():
+            return self.stop_requested or self._fail_event.is_set()
+
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.transcode_workers
+        ) as prepare_pool, concurrent.futures.ThreadPoolExecutor(
+            max_workers=max(1, self.concurrency)
+        ) as api_pool:
+
+            # Submit prepare tasks with staggered start only for API later
+            for task_i, ((slice_start, duration), actual_start) in enumerate(
+                self.slices_with_offsets
+            ):
+                if stop_flag():
+                    break
+                slice_index = self.slice_indices[task_i]
+                self.slice_manager.set_slice_status(
+                    slice_index, SliceStatus.WAITING_TRANSCODE
+                )
+                fut = prepare_pool.submit(
+                    self._prepare_one,
+                    task_i,
+                    slice_index,
+                    slice_start,
+                    duration,
+                    actual_start,
+                    stop_flag,
+                )
+                prepare_futures.append((fut, task_i, slice_index))
+
+            # As prepares complete, submit API work with delay between submissions
+            completed_prepare = 0
+            pending = {f: (ti, si) for f, ti, si in prepare_futures}
+
+            while pending and not stop_flag():
+                done, _ = concurrent.futures.wait(
+                    list(pending.keys()),
+                    timeout=0.2,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for fut in done:
+                    task_i, slice_index = pending.pop(fut)
+                    try:
+                        prepared = fut.result()
+                    except Exception as e:
+                        self.slice_manager.set_slice_status(
+                            slice_index, SliceStatus.FAILURE
+                        )
+                        self.log_signal.emit(
+                            slice_index, f"Prepare failed: {e}"
+                        )
+                        self._fail_event.set()
+                        break
+
+                    if prepared is None:
+                        if self.stop_requested or self._fail_event.is_set():
+                            break
+                        self.slice_manager.set_slice_status(
+                            slice_index, SliceStatus.FAILURE
+                        )
+                        self.log_signal.emit(slice_index, "Prepare returned None")
+                        self._fail_event.set()
+                        break
+
+                    # API submit delay (skip first)
+                    if completed_prepare > 0 and self.api_delay > 0:
+                        # Interruptible sleep
+                        for _ in range(int(self.api_delay * 10)):
+                            if stop_flag():
+                                break
+                            time.sleep(0.1)
+                    if stop_flag():
+                        break
+
+                    self.slice_manager.set_slice_status(
+                        slice_index, SliceStatus.TRANSCODED
+                    )
+                    api_fut = api_pool.submit(
+                        self._api_one, slice_index, prepared, stop_flag
+                    )
+                    api_futures.append((api_fut, slice_index))
+                    completed_prepare += 1
+
+            if self._fail_event.is_set() or self.stop_requested:
+                for f in list(pending.keys()):
+                    f.cancel()
+                for api_fut, _ in api_futures:
+                    api_fut.cancel()
+
+            # Wait for API futures
+            any_fail = self._fail_event.is_set()
+            for api_fut, slice_index in api_futures:
+                if self.stop_requested:
+                    break
+                try:
+                    ok = api_fut.result()
+                    if not ok:
+                        any_fail = True
+                        # Cancel remaining API work
+                        self._fail_event.set()
+                        for other, _ in api_futures:
+                            other.cancel()
+                        break
+                except Exception as e:
+                    self.log_signal.emit(slice_index, f"API error: {e}")
+                    self.slice_manager.set_slice_status(
+                        slice_index, SliceStatus.FAILURE
+                    )
+                    any_fail = True
+                    self._fail_event.set()
+                    break
+
+        if self.stop_requested:
+            self.log_signal.emit(MAIN_TAB_INDEX, "Transcription stopped by user")
+            self.finished_signal.emit(False, self.last_successful_result_dir or "")
+        elif any_fail:
+            self.finished_signal.emit(False, self.last_successful_result_dir or "")
+        else:
+            self.finished_signal.emit(
+                True, self.last_successful_result_dir or ""
+            )
+
+    def _prepare_one(
+        self, task_i, slice_index, slice_start, duration, actual_start, stop_flag
+    ):
+        self.log_signal.emit(
+            slice_index,
+            f"Waiting for audio size check… "
+            f"(segment {task_i + 1}/{self.total_slices})",
+        )
+        decision = self._wait_decision(slice_index)
+        if decision is None or stop_flag():
+            return None
+
+        needs_transcoding = decision.mode == "transcode"
+        output_format = decision.output_format
+        target_bitrate = decision.target_bitrate or 128000
+
+        self.log_signal.emit(
+            slice_index,
+            f"Decision: {decision.mode}, format={output_format}, "
+            f"bitrate={target_bitrate/1000:.0f}kbps, "
+            f"est={decision.estimated_size}, real={decision.real_size}",
+        )
+        self.slice_manager.set_slice_status(slice_index, SliceStatus.TRANSCODING)
+
+        def progress_cb(pct):
+            self.slice_manager.set_slice_progress(slice_index, pct)
+
+        prepared = self.transcriber.prepare_audio_segment(
+            input_file=self.file_path,
+            display_start=int(slice_start),
+            actual_start=int(actual_start),
+            duration=int(duration),
+            log_callback=lambda msg: self.log_signal.emit(slice_index, msg),
+            progress_callback=progress_cb,
+            perturbation_seed=self.perturbation_seed,
+            needs_transcoding=needs_transcoding,
+            target_bitrate=target_bitrate,
+            output_format=output_format,
+            preserve_audio_clips=self.preserve_audio_clips,
+            stop_flag=stop_flag,
+        )
+        return prepared
+
+    def _api_one(self, slice_index, prepared, stop_flag):
+        if stop_flag():
+            return False
+        self.slice_manager.set_slice_status(slice_index, SliceStatus.TRANSCRIBING)
+        result = self.transcriber.transcribe_prepared(
+            prepared,
+            cleanup_tmp=True,
+            log_callback=lambda msg: self.log_signal.emit(slice_index, msg),
+            dry_run=self.dry_run,
+        )
+        if result is None:
+            self.slice_manager.set_slice_status(slice_index, SliceStatus.FAILURE)
+            self.log_signal.emit(slice_index, "Transcription failed")
+            return False
+
+        with self.lock:
+            self.last_successful_result_dir = result.get("result_dir")
+        self.slice_manager.set_slice_status(slice_index, SliceStatus.DONE)
+        self._emit_progress()
+        self.log_signal.emit(slice_index, "Completed")
+        return True

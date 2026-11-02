@@ -6,7 +6,7 @@ from PyQt5.QtCore import Qt, QTimer, QEvent, QRectF
 from PyQt5.QtGui import QCursor, QPainter, QPen, QColor
 from .tab_interface import TabInterface
 from src.time_slicer.time_slicer import get_time_slices
-from src.time_slicer.probe_media_file import probe_media_file
+from src.transcriber_core.audio_size_checker import invalidate_probe_cache, probe_info_from_file
 from .segment_bar import SegmentBar
 import os
 import sys
@@ -14,81 +14,106 @@ import subprocess
 from PyQt5 import sip
 from .flying_message import show_flying_message
 from .util.add_zero_wide_char_to_str import add_zero_wide_char_to_str
+from .styles.style_manager import get_time_slicer_combined_stylesheet
 
-def get_stylesheet():
-    return """
-        QMainWindow, QWidget {
-            background-color: #f0f0f0;
-            font-family: Arial, sans-serif;
-        }
-        QLabel, QPushButton, QTabBar::tab {
-            color: #333333;
-            font-size: 14px;
-        }
-        QPushButton {
-            background-color: #4CAF50;
-            color: white;
-            border: none;
-            padding: 8px 16px;
-            border-radius: 4px;
-        }
-        QPushButton:hover {
-            background-color: #45a049;
-        }
-        QPushButton:disabled {
-            background-color: #a0a0a0;
-            color: #d0d0d0;
-        }
-        QLabel#drop_label {
-            border: 2px dashed #aaa;
-            padding: 20px;
-            background-color: #ffffff;
-            border-radius: 8px;
-            font-size: 18px;
-            font-weight: bold;
-            color: #888888;
-            /*unfortunately, no transition for QSS*/
-        }
-        QLabel#drop_label[dragOver="true"] {
-            border: 2px dashed #4CAF50;
-            background-color: #E8F5E9;
-            color: #4CAF50;
-        }
-        QPushButton#open_file_button {
-            background-color: #4CAF50;
-            color: white;
-        }
-        QPushButton#open_file_button:hover {
-            background-color: #45a049;
-        }
-        QPushButton#reload_button {
-            background-color: #FFB3B3;
-            color: white;
-            font-weight: bold;
-        }
-        QPushButton#reload_button:hover {
-            background-color: #FFA0A0;
-        }
-        QTabWidget::pane {
-            border: 1px solid #d0d0d0;
-            border-radius: 4px;
-        }
-        QTabBar::tab {
-            background-color: #e0e0e0;
-            border: 1px solid #c0c0c0;
-            border-bottom-color: #d0d0d0;
-            border-top-left-radius: 4px;
-            border-top-right-radius: 4px;
-            padding: 2px 5px;  /* Reduced padding to decrease height */
-            margin-right: 2px;
-        }
-        QTabBar::tab:selected, QTabBar::tab:hover {
-            background-color: #f0f0f0;
-        }
-        QTabBar::tab:selected {
-            border-bottom-color: #f0f0f0;
-        }
-    """
+# def get_stylesheet():
+#     return """
+#         QMainWindow, QWidget {
+#             background-color: #f0f0f0;
+#             font-family: Arial, sans-serif;
+#         }
+#         QLabel, QPushButton, QTabBar::tab {
+#             color: #333333;
+#             font-size: 14px;
+#         }
+#         QPushButton {
+#             background-color: #4CAF50;
+#             color: white;
+#             border: none;
+#             padding: 8px 16px;
+#             border-radius: 4px;
+#         }
+#         QPushButton:hover {
+#             background-color: #45a049;
+#         }
+#         QPushButton:disabled {
+#             background-color: #a0a0a0;
+#             color: #d0d0d0;
+#         }
+#         QLabel#drop_label {
+#             border: 2px dashed #aaa;
+#             padding: 20px;
+#             background-color: #ffffff;
+#             border-radius: 8px;
+#             font-size: 18px;
+#             font-weight: bold;
+#             color: #888888;
+#             /*unfortunately, no transition for QSS*/
+#         }
+#         QLabel#drop_label[dragOver="true"] {
+#             border: 2px dashed #4CAF50;
+#             background-color: #E8F5E9;
+#             color: #4CAF50;
+#         }
+#         QPushButton#open_file_button {
+#             background-color: #4CAF50;
+#             color: white;
+#         }
+#         QPushButton#open_file_button:hover {
+#             background-color: #45a049;
+#         }
+#         QPushButton#reload_button {
+#             background-color: #FFB3B3;
+#             color: white;
+#             font-weight: bold;
+#         }
+#         QPushButton#reload_button:hover {
+#             background-color: #FFA0A0;
+#         }
+#         QTabWidget::pane {
+#             border: 1px solid #d0d0d0;
+#             border-radius: 4px;
+#         }
+#         QTabBar::tab {
+#             background-color: #e0e0e0;
+#             border: 1px solid #c0c0c0;
+#             border-bottom-color: #d0d0d0;
+#             border-top-left-radius: 4px;
+#             border-top-right-radius: 4px;
+#             padding: 2px 5px;  /* Reduced padding to decrease height */
+#             margin-right: 2px;
+#         }
+#         QTabBar::tab:selected, QTabBar::tab:hover {
+#             background-color: #f0f0f0;
+#         }
+#         QTabBar::tab:selected {
+#             border-bottom-color: #f0f0f0;
+#         }
+#         QComboBox {
+#             background-color: #ffffff;
+#             border: 1px solid #c0c0c0;
+#             border-radius: 4px;
+#             padding: 5px;
+#             min-width: 100px;
+#         }
+#         QComboBox:hover {
+#             border: 1px solid #4CAF50;
+#         }
+#         QComboBox:disabled {
+#             background-color: #f0f0f0;
+#             color: #a0a0a0;
+#         }
+#         QComboBox::drop-down {
+#             border: none;
+#             padding-right: 10px;
+#         }
+#         # QComboBox::down-arrow {
+#         #     /* Unicode triangle character ▼ */
+#         #     color: #666666;
+#         #     font-size: 12px;
+#         # }
+# }
+#     """
 
 """
 class SegmentBar(QFrame):
@@ -173,10 +198,16 @@ class TimeSlicerTab(TabInterface):
         self.current_file_path = ""
         self.file_duration = 0
         self.file_audio_bitrate = 0
+        self.can_copy_codec = False
+        self.has_perturbation = False
+        self.needs_transcoding = False
+        self.effective_bitrate = 0
+        self.output_format = None
+        self.external_slices = None
         self.current_flying_label = None
 
         self.init_ui()
-        self.setStyleSheet(get_stylesheet())
+        self.setStyleSheet(get_time_slicer_combined_stylesheet())
 
     def init_ui(self):
         layout = QVBoxLayout()
@@ -209,6 +240,8 @@ class TimeSlicerTab(TabInterface):
         layout.addWidget(self.file_length_label)
 
         self.segment_bar = SegmentBar(mode="time_slicer")
+        # Connect perturbation signal to handle slicing recalculation
+        self.segment_bar.perturbation_changed.connect(self.on_perturbation_changed)
         layout.addWidget(self.segment_bar)
 
         button_layout = QHBoxLayout()
@@ -319,20 +352,29 @@ class TimeSlicerTab(TabInterface):
         if file_path:
             self.current_file_path = file_path
             self.drop_label.setText("File opened successfully from explorer!")
-            self.parse_file_duration_and_bitrate(file_path)
             self.update_file_info()
     # end click to open file #
 
     def parse_file_duration_and_bitrate(self, file_path):
+        # Packet scan for streams without bit_rate demuxes the whole file
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            self.file_duration, self.file_audio_bitrate = probe_media_file(file_path)
+            info = probe_info_from_file(file_path)
+            self.file_duration = info.duration
+            self.file_audio_bitrate = info.audio_bitrate
+            self.can_copy_codec = info.can_copy_codec
+            codec_str = " (can copy)" if self.can_copy_codec else " (needs transcode)"
             self.file_length_label.setText(
-                f"File length: {self.file_duration:.2f} seconds, \
-                Audio bitrate: {self.file_audio_bitrate/1000:.2f} kbps")
+                f"File length: {self.file_duration:.2f} seconds, "
+                f"Audio bitrate: {self.file_audio_bitrate/1000:.2f} kbps "
+                f"[{info.bitrate_source}]{codec_str}")
         except Exception as e:
             self.file_length_label.setText(f"Error: {str(e)}")
+        finally:
+            QApplication.restoreOverrideCursor()
 
     def update_file_info(self):
+        self.external_slices = None
         display_path = add_zero_wide_char_to_str(self.current_file_path)
         self.file_path_label.setText(f"File path: {display_path}")
         self.parse_file_duration_and_bitrate(self.current_file_path)
@@ -342,7 +384,8 @@ class TimeSlicerTab(TabInterface):
         main_window = self.get_main_window()
         if main_window and hasattr(main_window, 'update_transcription_tab'):
             main_window.update_transcription_tab(
-                self.current_file_path, self.file_duration, self.segment_bar.segments)
+                self.current_file_path, self.file_duration, self.segment_bar.segments,
+                self.needs_transcoding, self.effective_bitrate, self.output_format)
         else:
             print("Warning: Could not update transcription tab")
 
@@ -356,11 +399,59 @@ class TimeSlicerTab(TabInterface):
 
     def update_segments(self):
         if self.file_duration:
-            slices = get_time_slices(self.file_duration, self.file_audio_bitrate)
-            self.segment_bar.set_segments(slices)
+            slices, needs_transcoding, effective_bitrate, output_format = get_time_slices(
+                self.file_duration, self.file_audio_bitrate, 
+                self.can_copy_codec, self.has_perturbation
+            )
+            if self.external_slices is not None:
+                slices = self.external_slices
+            self.needs_transcoding = needs_transcoding
+            self.effective_bitrate = effective_bitrate
+            self.output_format = output_format
+            self.segment_bar.set_segments(slices, needs_transcoding, effective_bitrate)
+            # Note: Transcoding info is shown in the segment bar visualization (serrated edges + tooltip)
         else:
             self.segment_bar.set_segments([])
 
+    def apply_external_slices(self, file_path, slices):
+        """Adopt a slice plan pushed from another tab (VAD) and re-probe the file."""
+        if file_path != self.current_file_path:
+            self.current_file_path = file_path
+            display_path = add_zero_wide_char_to_str(file_path)
+            self.file_path_label.setText(f"File path: {display_path}")
+        invalidate_probe_cache(file_path)
+        self.parse_file_duration_and_bitrate(file_path)
+        self.external_slices = list(slices)
+        self.update_segments()
+
+    def on_perturbation_changed(self, seed):
+        """Handle perturbation toggle - recalculate slicing as it affects can_copy"""
+        was_perturbation = self.has_perturbation
+        self.has_perturbation = (seed is not None)
+        
+        # Only recalculate if we have a file loaded and perturbation state changed
+        if self.file_duration > 0 and was_perturbation != self.has_perturbation:
+            old_can_copy = self.can_copy_codec and not was_perturbation
+            new_can_copy = self.can_copy_codec and not self.has_perturbation
+            
+            # Recalculate slicing
+            self.update_segments()
+            
+            # Show flying message to inform user
+            if old_can_copy and not new_can_copy:
+                from .flying_message import show_flying_message
+                show_flying_message(self, "Perturbation enabled: Audio will be re-encoded")
+            elif not old_can_copy and new_can_copy:
+                from .flying_message import show_flying_message
+                show_flying_message(self, "Perturbation disabled: Audio can be copied without re-encoding")
+            
+            # Update main window with new slicing info
+            main_window = self.get_main_window()
+            if main_window and hasattr(main_window, 'update_transcription_tab'):
+                main_window.update_transcription_tab(
+                    self.current_file_path, self.file_duration, self.segment_bar.segments,
+                    self.needs_transcoding, self.effective_bitrate, self.output_format)
+    
     def reload_application(self):
         QApplication.quit()
         subprocess.Popen([sys.executable] + sys.argv)

@@ -9,3 +9,9 @@ transcription_result/**
 tmp_audio_segments/**
 *.pyc
 config.yaml
+原文整块.txt
+model_selector_starred.yaml
+desktop.ini
+*.docx
+# local translation background notes, read by agent only; history kept by OneDrive
+context-cards/

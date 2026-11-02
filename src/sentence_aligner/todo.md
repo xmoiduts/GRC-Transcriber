@@ -1,0 +1,1 @@
+doc: see `doc/sentence-aligner-axis-loader.md` for the current axis loader contract.
