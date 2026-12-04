@@ -35,6 +35,10 @@ class TimelineController(QObject):
     def visible_duration_sec(self) -> float:
         return self.viewport_width_px / max(self.pixels_per_second, 1)
 
+    @property
+    def center_time_sec(self) -> float:
+        return self.view_x_to_time(self.viewport_width_px / 2.0)
+
     def set_duration(self, duration_sec: float):
         self.duration_sec = max(float(duration_sec), 1.0)
         self.set_offset_px(min(self.offset_px, self.max_offset_px), emit_viewport=False)

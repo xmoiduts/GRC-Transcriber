@@ -32,6 +32,37 @@ PROGRESS_BAR_HEIGHT = 8
 PROGRESS_BAR_MARGIN = 6
 SLICE_LENGTH_PRESETS = ("~10min", "<3min", "<1min", "<30s")
 SLICE_TOOL_DEFAULT_NOTE = "Hover a Slice Tool control for guidance.\n "
+SLICE_NAV_BUTTON_SIZE = 22
+SLICE_NAV_GAP = 4
+
+
+def find_adjacent_slice_cut(
+    cuts: list[int],
+    center_sec: float,
+    pixels_per_second: float,
+    direction: int,
+) -> int | None:
+    """Return the previous/next integer-second cut relative to the viewport centerline.
+
+    ``center_on_time`` rounds ``offset_px`` to an integer pixel, so the reported
+    centerline can sit up to ``0.5 / pixels_per_second`` away from the target cut.
+    An adaptive tolerance keeps consecutive 1-second cuts navigable without
+    getting stuck on the current cut after a round-trip.
+    """
+    if not cuts or direction == 0:
+        return None
+
+    eps = min(0.45, 0.75 / max(float(pixels_per_second), 1.0))
+    if direction < 0:
+        idx = bisect.bisect_left(cuts, center_sec - eps) - 1
+        if idx < 0:
+            return None
+        return cuts[idx]
+
+    idx = bisect.bisect_right(cuts, center_sec + eps)
+    if idx >= len(cuts):
+        return None
+    return cuts[idx]
 
 
 @dataclass(frozen=True)
@@ -237,6 +268,106 @@ class MethodTimelineTrackWidget(PannableTrackWidget):
         self.processed_ranges: list[VadTimeRange] = []
         self.active_ranges: list[VadTimeRange] = []
 
+        self._init_slice_nav_overlay()
+        self.controller.viewport_changed.connect(self._update_slice_nav_state)
+
+    def _init_slice_nav_overlay(self):
+        self._slice_nav_widget = QFrame(self)
+        self._slice_nav_widget.setObjectName("sliceNavOverlay")
+        self._slice_nav_widget.setStyleSheet(_slice_nav_overlay_stylesheet())
+        nav_layout = QHBoxLayout(self._slice_nav_widget)
+        nav_layout.setContentsMargins(4, 2, 4, 2)
+        nav_layout.setSpacing(SLICE_NAV_GAP)
+
+        self.prev_slice_btn = QPushButton("<-")
+        self.next_slice_btn = QPushButton("->")
+        for button in (self.prev_slice_btn, self.next_slice_btn):
+            button.setFixedSize(SLICE_NAV_BUTTON_SIZE, SLICE_NAV_BUTTON_SIZE)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setFocusPolicy(Qt.NoFocus)
+            nav_layout.addWidget(button)
+
+        self.prev_slice_btn.clicked.connect(lambda: self._navigate_slice_cut(-1))
+        self.next_slice_btn.clicked.connect(lambda: self._navigate_slice_cut(1))
+        self._slice_nav_widget.installEventFilter(self)
+        self.prev_slice_btn.installEventFilter(self)
+        self.next_slice_btn.installEventFilter(self)
+        self._slice_nav_widget.hide()
+        self._reposition_slice_nav_overlay()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reposition_slice_nav_overlay()
+
+    def eventFilter(self, obj, event):
+        if obj in (self._slice_nav_widget, self.prev_slice_btn, self.next_slice_btn):
+            if event.type() in (QEvent.Enter, QEvent.HoverEnter, QEvent.Leave, QEvent.HoverLeave):
+                self._clear_blade_hover_preview()
+            if event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseMove):
+                # Keep blade-mode / drag-pan from treating overlay clicks as track clicks.
+                return False
+        return super().eventFilter(obj, event)
+
+    def _reposition_slice_nav_overlay(self):
+        self._slice_nav_widget.adjustSize()
+        pill_w = self._slice_nav_widget.sizeHint().width()
+        pill_h = self._slice_nav_widget.sizeHint().height()
+        x = max(0, (self.width() - pill_w) // 2)
+        y = PROGRESS_BAR_HEIGHT + 4
+        self._slice_nav_widget.setGeometry(x, y, pill_w, pill_h)
+        self._slice_nav_widget.raise_()
+
+    def _clear_blade_hover_preview(self):
+        if self._hover_time_sec is None and self._snapped_sec is None:
+            return
+        self._hover_time_sec = None
+        self._snapped_sec = None
+        self.update()
+
+    def _navigate_slice_cut(self, direction: int):
+        target = find_adjacent_slice_cut(
+            self.confirmed_cuts,
+            self.controller.center_time_sec,
+            self.controller.pixels_per_second,
+            direction,
+        )
+        if target is None:
+            return
+        self.controller.center_on_time(float(target))
+
+    def _update_slice_nav_state(self):
+        if not self.confirmed_cuts:
+            self._slice_nav_widget.hide()
+            return
+
+        self._slice_nav_widget.show()
+        self._reposition_slice_nav_overlay()
+        center_sec = self.controller.center_time_sec
+        pps = self.controller.pixels_per_second
+        prev_cut = find_adjacent_slice_cut(self.confirmed_cuts, center_sec, pps, -1)
+        next_cut = find_adjacent_slice_cut(self.confirmed_cuts, center_sec, pps, 1)
+
+        prev_enabled = prev_cut is not None and self.controller.offset_px > 0
+        next_enabled = (
+            next_cut is not None and self.controller.offset_px < self.controller.max_offset_px
+        )
+        self.prev_slice_btn.setEnabled(prev_enabled)
+        self.next_slice_btn.setEnabled(next_enabled)
+
+        if prev_enabled:
+            self.prev_slice_btn.setToolTip(
+                f"Previous slice line ({_format_time_label(float(prev_cut))})"
+            )
+        else:
+            self.prev_slice_btn.setToolTip("No previous slice line")
+
+        if next_enabled:
+            self.next_slice_btn.setToolTip(
+                f"Next slice line ({_format_time_label(float(next_cut))})"
+            )
+        else:
+            self.next_slice_btn.setToolTip("No next slice line")
+
     def set_vad_intervals(self, vad_intervals: list[VadInterval]):
         self.vad_intervals = vad_intervals
         self.update()
@@ -256,6 +387,33 @@ class MethodTimelineTrackWidget(PannableTrackWidget):
             self._hover_time_sec = None
             self._snapped_sec = None
         self.update()
+
+    def add_confirmed_cut(self, cut_sec: float | int) -> int:
+        snapped = max(0, round(float(cut_sec)))
+        if snapped not in self.confirmed_cuts:
+            bisect.insort(self.confirmed_cuts, snapped)
+            self.cut_created.emit(snapped)
+            self.update()
+            self._update_slice_nav_state()
+        return snapped
+
+    def remove_confirmed_cut(self, cut_sec: float | int) -> int | None:
+        snapped = max(0, round(float(cut_sec)))
+        if snapped not in self.confirmed_cuts:
+            return None
+        self.confirmed_cuts.remove(snapped)
+        self.cut_deleted.emit(snapped)
+        self.update()
+        self._update_slice_nav_state()
+        return snapped
+
+    def clear_confirmed_cuts(self):
+        if not self.confirmed_cuts:
+            self._update_slice_nav_state()
+            return
+        self.confirmed_cuts = []
+        self.update()
+        self._update_slice_nav_state()
 
     def get_slices(self, duration: float) -> list[tuple[int, int]]:
         """Convert confirmed cut points into (start, duration) pairs."""
@@ -289,20 +447,21 @@ class MethodTimelineTrackWidget(PannableTrackWidget):
             time_sec = self.controller.view_x_to_time(event.pos().x())
             snapped = max(0, round(time_sec))
             if event.modifiers() & Qt.ShiftModifier:
-                if snapped in self.confirmed_cuts:
-                    self.confirmed_cuts.remove(snapped)
-                    self.cut_deleted.emit(snapped)
+                self.remove_confirmed_cut(snapped)
             else:
-                if snapped not in self.confirmed_cuts:
-                    bisect.insort(self.confirmed_cuts, snapped)
-                    self.cut_created.emit(snapped)
-            self.update()
+                self.add_confirmed_cut(snapped)
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
         if self.blade_mode_active and self._drag_last_global_x is None:
+            if self._slice_nav_widget.isVisible() and self._slice_nav_widget.geometry().contains(
+                event.pos()
+            ):
+                self._clear_blade_hover_preview()
+                event.accept()
+                return
             time_sec = self.controller.view_x_to_time(event.pos().x())
             self._hover_time_sec = time_sec
             self._snapped_sec = max(0, round(time_sec))
@@ -849,11 +1008,7 @@ class VadMethodRow(QFrame):
         return float(max(self.track_widget.confirmed_cuts))
 
     def add_confirmed_cut(self, cut_sec: float) -> int:
-        snapped = max(0, round(float(cut_sec)))
-        if snapped not in self.track_widget.confirmed_cuts:
-            bisect.insort(self.track_widget.confirmed_cuts, snapped)
-            self.track_widget.update()
-        return snapped
+        return self.track_widget.add_confirmed_cut(cut_sec)
 
     def set_auto_running(self, running: bool):
         self.control_panel.set_auto_checked(running)
@@ -942,7 +1097,7 @@ class VadTimelinePanel(QWidget):
         self._active_ranges = []
 
         for row, method_spec in zip(self.method_rows, self.method_specs):
-            row.track_widget.confirmed_cuts = []
+            row.track_widget.clear_confirmed_cuts()
             row.track_widget.set_blade_mode(False)
             row.control_panel.set_manual_checked(False)
             row.control_panel.set_auto_checked(False)
@@ -1008,7 +1163,7 @@ class VadTimelinePanel(QWidget):
         self._processed_ranges = []
         self._active_ranges = []
         for row in self.method_rows:
-            row.track_widget.confirmed_cuts = []
+            row.track_widget.clear_confirmed_cuts()
             row.track_widget.set_blade_mode(False)
             row.control_panel.set_manual_checked(False)
             row.control_panel.set_auto_checked(False)
@@ -1066,6 +1221,32 @@ def _slice_tool_button_stylesheet() -> str:
         }
         QPushButton:disabled {
             color: #999999;
+        }
+    """
+
+
+def _slice_nav_overlay_stylesheet() -> str:
+    return """
+        QFrame#sliceNavOverlay {
+            background-color: rgba(255, 255, 255, 210);
+            border: 1px solid #C5CBD5;
+            border-radius: 6px;
+        }
+        QFrame#sliceNavOverlay QPushButton {
+            background-color: transparent;
+            border: 1px solid transparent;
+            border-radius: 4px;
+            color: #44546A;
+            font-weight: bold;
+            padding: 0px;
+        }
+        QFrame#sliceNavOverlay QPushButton:hover:enabled {
+            background-color: rgba(74, 144, 217, 40);
+            border: 1px solid #4A90D9;
+            color: #1F3A5F;
+        }
+        QFrame#sliceNavOverlay QPushButton:disabled {
+            color: #A0A8B4;
         }
     """
 

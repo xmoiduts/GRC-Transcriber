@@ -2,7 +2,7 @@ from PyQt5.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton, 
     QFileDialog, QToolTip, QApplication
 )
-from PyQt5.QtCore import Qt, QTimer, QEvent, QRectF
+from PyQt5.QtCore import Qt, QTimer, QThread, QEvent, QRectF, pyqtSignal
 from PyQt5.QtGui import QCursor, QPainter, QPen, QColor
 from .tab_interface import TabInterface
 from src.time_slicer.time_slicer import get_time_slices
@@ -191,6 +191,25 @@ class SegmentBar(QFrame):
         super().leaveEvent(event)
 """
 
+class MediaProbeThread(QThread):
+    """Background worker that probes media duration/bitrate without blocking UI."""
+
+    probe_succeeded = pyqtSignal(int, object)  # (request_id, ProbeInfo)
+    probe_failed = pyqtSignal(int, str)        # (request_id, error_message)
+
+    def __init__(self, request_id: int, file_path: str, parent=None):
+        super().__init__(parent)
+        self.request_id = request_id
+        self.file_path = file_path
+
+    def run(self):
+        try:
+            info = probe_info_from_file(self.file_path)
+            self.probe_succeeded.emit(self.request_id, info)
+        except Exception as e:
+            self.probe_failed.emit(self.request_id, str(e))
+
+
 class TimeSlicerTab(TabInterface):
     def __init__(self):
         super().__init__("Time Slicer")
@@ -205,6 +224,9 @@ class TimeSlicerTab(TabInterface):
         self.output_format = None
         self.external_slices = None
         self.current_flying_label = None
+        self._probe_request_id = 0
+        self._probe_threads = set()
+        self._pending_probe_meta = {}
 
         self.init_ui()
         self.setStyleSheet(get_time_slicer_combined_stylesheet())
@@ -340,8 +362,11 @@ class TimeSlicerTab(TabInterface):
         files = [u.toLocalFile() for u in event.mimeData().urls()]
         if files:
             self.current_file_path = files[0]
-            self.drop_label.setText("File opened successfully from drag and drop!")
-            self.update_file_info()
+            self.drop_label.setText("Probing dropped file...")
+            self.update_file_info(
+                success_drop_text="File opened successfully from drag and drop!",
+                failure_drop_text="Failed to load dropped file",
+            )
     # end frag and drop #
 
     # click to open file #
@@ -351,43 +376,103 @@ class TimeSlicerTab(TabInterface):
             "Media Files (*.mp3 *.mp4 *.avi *.mov *.wav *.m4a)")
         if file_path:
             self.current_file_path = file_path
-            self.drop_label.setText("File opened successfully from explorer!")
-            self.update_file_info()
+            self.drop_label.setText("Probing selected file...")
+            self.update_file_info(
+                success_drop_text="File opened successfully from explorer!",
+                failure_drop_text="Failed to load selected file",
+            )
     # end click to open file #
 
-    def parse_file_duration_and_bitrate(self, file_path):
-        # Packet scan for streams without bit_rate demuxes the whole file
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            info = probe_info_from_file(file_path)
-            self.file_duration = info.duration
-            self.file_audio_bitrate = info.audio_bitrate
-            self.can_copy_codec = info.can_copy_codec
-            codec_str = " (can copy)" if self.can_copy_codec else " (needs transcode)"
-            self.file_length_label.setText(
-                f"File length: {self.file_duration:.2f} seconds, "
-                f"Audio bitrate: {self.file_audio_bitrate/1000:.2f} kbps "
-                f"[{info.bitrate_source}]{codec_str}")
-        except Exception as e:
-            self.file_length_label.setText(f"Error: {str(e)}")
-        finally:
-            QApplication.restoreOverrideCursor()
+    def _start_async_probe(
+        self,
+        file_path,
+        notify_other_tabs=True,
+        external_slices=None,
+        success_drop_text=None,
+        failure_drop_text=None,
+    ):
+        self._probe_request_id += 1
+        req_id = self._probe_request_id
 
-    def update_file_info(self):
-        self.external_slices = None
+        # Clear stale metadata while probing
+        self.file_duration = 0
+        self.file_audio_bitrate = 0
+        self.can_copy_codec = False
+        self.needs_transcoding = False
+        self.effective_bitrate = 0
+        self.output_format = None
+        self.external_slices = list(external_slices) if external_slices is not None else None
+
+        self.file_length_label.setText("File length: Probing media metadata...")
+        self.segment_bar.set_loading(True, "Loading media info...")
+
+        self._pending_probe_meta[req_id] = {
+            "notify_other_tabs": notify_other_tabs,
+            "success_drop_text": success_drop_text,
+            "failure_drop_text": failure_drop_text,
+        }
+
+        thread = MediaProbeThread(req_id, file_path, parent=self)
+        self._probe_threads.add(thread)
+        thread.probe_succeeded.connect(self._on_probe_succeeded)
+        thread.probe_failed.connect(self._on_probe_failed)
+        thread.finished.connect(lambda t=thread: self._on_probe_thread_finished(t))
+        thread.start()
+
+    def _on_probe_thread_finished(self, thread):
+        self._probe_threads.discard(thread)
+        thread.deleteLater()
+
+    def _on_probe_succeeded(self, req_id, info):
+        meta = self._pending_probe_meta.pop(req_id, None) or {}
+        if req_id != self._probe_request_id:
+            return
+
+        self.file_duration = info.duration
+        self.file_audio_bitrate = info.audio_bitrate
+        self.can_copy_codec = info.can_copy_codec
+        codec_str = " (can copy)" if self.can_copy_codec else " (needs transcode)"
+        self.file_length_label.setText(
+            f"File length: {self.file_duration:.2f} seconds, "
+            f"Audio bitrate: {self.file_audio_bitrate/1000:.2f} kbps "
+            f"[{info.bitrate_source}]{codec_str}")
+        if meta.get("success_drop_text"):
+            self.drop_label.setText(meta["success_drop_text"])
+
+        self.segment_bar.set_loading(False)
+        self.update_segments()
+
+        if meta.get("notify_other_tabs", True):
+            main_window = self.get_main_window()
+            if main_window and hasattr(main_window, 'update_transcription_tab'):
+                main_window.update_transcription_tab(
+                    self.current_file_path, self.file_duration, self.segment_bar.segments,
+                    self.needs_transcoding, self.effective_bitrate, self.output_format)
+            else:
+                print("Warning: Could not update transcription tab")
+
+    def _on_probe_failed(self, req_id, error_msg):
+        meta = self._pending_probe_meta.pop(req_id, None) or {}
+        if req_id != self._probe_request_id:
+            return
+
+        self.file_duration = 0
+        self.segment_bar.set_loading(False)
+        self.segment_bar.set_segments([])
+        self.file_length_label.setText(f"Error: {error_msg}")
+        if meta.get("failure_drop_text"):
+            self.drop_label.setText(meta["failure_drop_text"])
+
+    def update_file_info(self, success_drop_text=None, failure_drop_text=None):
         display_path = add_zero_wide_char_to_str(self.current_file_path)
         self.file_path_label.setText(f"File path: {display_path}")
-        self.parse_file_duration_and_bitrate(self.current_file_path)
-        self.update_segments()
-        
-        # Find the main window and update the transcription tab
-        main_window = self.get_main_window()
-        if main_window and hasattr(main_window, 'update_transcription_tab'):
-            main_window.update_transcription_tab(
-                self.current_file_path, self.file_duration, self.segment_bar.segments,
-                self.needs_transcoding, self.effective_bitrate, self.output_format)
-        else:
-            print("Warning: Could not update transcription tab")
+        self._start_async_probe(
+            self.current_file_path,
+            notify_other_tabs=True,
+            external_slices=None,
+            success_drop_text=success_drop_text,
+            failure_drop_text=failure_drop_text,
+        )
 
     def get_main_window(self):
         parent = self.parent()
@@ -414,15 +499,17 @@ class TimeSlicerTab(TabInterface):
             self.segment_bar.set_segments([])
 
     def apply_external_slices(self, file_path, slices):
-        """Adopt a slice plan pushed from another tab (VAD) and re-probe the file."""
+        """Adopt a slice plan pushed from another tab (VAD) and re-probe the file asynchronously."""
         if file_path != self.current_file_path:
             self.current_file_path = file_path
             display_path = add_zero_wide_char_to_str(file_path)
             self.file_path_label.setText(f"File path: {display_path}")
         invalidate_probe_cache(file_path)
-        self.parse_file_duration_and_bitrate(file_path)
-        self.external_slices = list(slices)
-        self.update_segments()
+        self._start_async_probe(
+            file_path,
+            notify_other_tabs=False,
+            external_slices=list(slices),
+        )
 
     def on_perturbation_changed(self, seed):
         """Handle perturbation toggle - recalculate slicing as it affects can_copy"""

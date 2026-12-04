@@ -145,7 +145,13 @@ class GroupedLogView(QWidget):
         self.tab_bar.set_tab_meta(0, SliceStatus.IDLE.value, 0.0)
         self._main_browser.clear()
 
-    def ensure_slice_tab(self, slice_index: int, start: float, duration: float) -> int:
+    def ensure_slice_tab(
+        self,
+        slice_index: int,
+        start: float,
+        duration: float,
+        initial_status: str = SliceStatus.SELECTED.value,
+    ) -> int:
         """Create tab for slice if missing. Returns QTabWidget index."""
         if slice_index in self._slice_to_tab:
             return self._slice_to_tab[slice_index]
@@ -157,7 +163,7 @@ class GroupedLogView(QWidget):
         tab_idx = self.tabs.addTab(browser, title)
         self._slice_to_tab[slice_index] = tab_idx
         self._browsers[slice_index] = browser
-        self.tab_bar.set_tab_meta(tab_idx, SliceStatus.WAITING_TRANSCODE.value, 0.0)
+        self.tab_bar.set_tab_meta(tab_idx, initial_status, 0.0)
         return tab_idx
 
     def append_log(self, slice_index: int, message: str):

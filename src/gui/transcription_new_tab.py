@@ -55,6 +55,9 @@ import subprocess
 import time
 import threading
 import concurrent.futures
+import heapq
+from collections import deque
+from pathlib import Path
 from typing import Optional, Any
 
 
@@ -926,121 +929,178 @@ class TranscriptionThread(QThread):
             self.finished_signal.emit(False, "")
 
     def _run_pipeline(self):
-        api_futures = []
-        prepare_futures = []
+        max_parallel = max(1, self.concurrency)
+        remaining = deque(
+            (task_i, self.slice_indices[task_i], slice_start, duration, actual_start)
+            for task_i, ((slice_start, duration), actual_start) in enumerate(
+                self.slices_with_offsets
+            )
+        )
+        active_prepare = {}  # future -> (task_i, slice_index)
+        ready_heap = []      # min-heap of (task_i, slice_index, prepared)
+        active_api = {}      # future -> (slice_index, prepared)
+        last_api_submit: Optional[float] = None
 
         def stop_flag():
             return self.stop_requested or self._fail_event.is_set()
 
+        def cleanup_prepared(prepared):
+            self._cleanup_prepared(prepared)
+
         with concurrent.futures.ThreadPoolExecutor(
             max_workers=self.transcode_workers
         ) as prepare_pool, concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(1, self.concurrency)
+            max_workers=max_parallel
         ) as api_pool:
-
-            # Submit prepare tasks with staggered start only for API later
-            for task_i, ((slice_start, duration), actual_start) in enumerate(
-                self.slices_with_offsets
+            while (
+                not stop_flag()
+                and (remaining or active_prepare or ready_heap or active_api)
             ):
-                if stop_flag():
-                    break
-                slice_index = self.slice_indices[task_i]
-                self.slice_manager.set_slice_status(
-                    slice_index, SliceStatus.WAITING_TRANSCODE
-                )
-                fut = prepare_pool.submit(
-                    self._prepare_one,
-                    task_i,
-                    slice_index,
-                    slice_start,
-                    duration,
-                    actual_start,
-                    stop_flag,
-                )
-                prepare_futures.append((fut, task_i, slice_index))
-
-            # As prepares complete, submit API work with delay between submissions
-            completed_prepare = 0
-            pending = {f: (ti, si) for f, ti, si in prepare_futures}
-
-            while pending and not stop_flag():
-                done, _ = concurrent.futures.wait(
-                    list(pending.keys()),
-                    timeout=0.2,
-                    return_when=concurrent.futures.FIRST_COMPLETED,
-                )
-                for fut in done:
-                    task_i, slice_index = pending.pop(fut)
-                    try:
-                        prepared = fut.result()
-                    except Exception as e:
-                        self.slice_manager.set_slice_status(
-                            slice_index, SliceStatus.FAILURE
-                        )
-                        self.log_signal.emit(
-                            slice_index, f"Prepare failed: {e}"
-                        )
-                        self._fail_event.set()
-                        break
-
-                    if prepared is None:
-                        if self.stop_requested or self._fail_event.is_set():
+                # 1. Stage 2 dispatch (API in process <= max_parallel, paced by api_delay,
+                #    min task_i first among ready slices)
+                while ready_heap and len(active_api) < max_parallel and not stop_flag():
+                    now = time.monotonic()
+                    if last_api_submit is not None and self.api_delay > 0:
+                        if (now - last_api_submit) < self.api_delay:
                             break
-                        self.slice_manager.set_slice_status(
-                            slice_index, SliceStatus.FAILURE
-                        )
-                        self.log_signal.emit(slice_index, "Prepare returned None")
-                        self._fail_event.set()
-                        break
-
-                    # API submit delay (skip first)
-                    if completed_prepare > 0 and self.api_delay > 0:
-                        # Interruptible sleep
-                        for _ in range(int(self.api_delay * 10)):
-                            if stop_flag():
-                                break
-                            time.sleep(0.1)
-                    if stop_flag():
-                        break
-
+                    _task_i, slice_index, prepared = heapq.heappop(ready_heap)
                     self.slice_manager.set_slice_status(
-                        slice_index, SliceStatus.TRANSCODED
+                        slice_index, SliceStatus.TRANSCRIBING
                     )
                     api_fut = api_pool.submit(
                         self._api_one, slice_index, prepared, stop_flag
                     )
-                    api_futures.append((api_fut, slice_index))
-                    completed_prepare += 1
+                    active_api[api_fut] = (slice_index, prepared)
+                    last_api_submit = time.monotonic()
 
-            if self._fail_event.is_set() or self.stop_requested:
-                for f in list(pending.keys()):
-                    f.cancel()
-                for api_fut, _ in api_futures:
-                    api_fut.cancel()
-
-            # Wait for API futures
-            any_fail = self._fail_event.is_set()
-            for api_fut, slice_index in api_futures:
-                if self.stop_requested:
-                    break
-                try:
-                    ok = api_fut.result()
-                    if not ok:
-                        any_fail = True
-                        # Cancel remaining API work
-                        self._fail_event.set()
-                        for other, _ in api_futures:
-                            other.cancel()
-                        break
-                except Exception as e:
-                    self.log_signal.emit(slice_index, f"API error: {e}")
-                    self.slice_manager.set_slice_status(
-                        slice_index, SliceStatus.FAILURE
+                # 2. Stage 1 admission (prepare + ready buffer <= max_parallel, in order)
+                while (
+                    remaining
+                    and (len(active_prepare) + len(ready_heap)) < max_parallel
+                    and not stop_flag()
+                ):
+                    task_i, slice_index, slice_start, duration, actual_start = (
+                        remaining.popleft()
                     )
-                    any_fail = True
-                    self._fail_event.set()
+                    self.slice_manager.set_slice_status(
+                        slice_index, SliceStatus.WAITING_TRANSCODE
+                    )
+                    fut = prepare_pool.submit(
+                        self._prepare_one,
+                        task_i,
+                        slice_index,
+                        slice_start,
+                        duration,
+                        actual_start,
+                        stop_flag,
+                    )
+                    active_prepare[fut] = (task_i, slice_index)
+
+                if stop_flag():
                     break
 
+                # 3. Wait for any active prepare/API completion or api_delay expiry
+                wait_timeout = 0.15
+                if (
+                    ready_heap
+                    and len(active_api) < max_parallel
+                    and last_api_submit is not None
+                    and self.api_delay > 0
+                ):
+                    delay_left = self.api_delay - (time.monotonic() - last_api_submit)
+                    if delay_left <= 0:
+                        continue
+                    wait_timeout = min(wait_timeout, delay_left)
+
+                wait_set = set(active_prepare.keys()) | set(active_api.keys())
+                if not wait_set:
+                    if ready_heap:
+                        time.sleep(max(0.01, wait_timeout))
+                    continue
+
+                done, _ = concurrent.futures.wait(
+                    wait_set,
+                    timeout=wait_timeout,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+
+                # 4. Drain ALL completed futures before next dispatch so simultaneous
+                #    prepare completions enter ready_heap together and dispatch in order.
+                for fut in done:
+                    if fut in active_prepare:
+                        task_i, slice_index = active_prepare.pop(fut)
+                        try:
+                            prepared = fut.result()
+                        except Exception as e:
+                            self.slice_manager.set_slice_status(
+                                slice_index, SliceStatus.FAILURE
+                            )
+                            self.log_signal.emit(
+                                slice_index, f"Prepare failed: {e}"
+                            )
+                            self._fail_event.set()
+                            continue
+
+                        if prepared is None:
+                            if self.stop_requested or self._fail_event.is_set():
+                                continue
+                            self.slice_manager.set_slice_status(
+                                slice_index, SliceStatus.FAILURE
+                            )
+                            self.log_signal.emit(slice_index, "Prepare returned None")
+                            self._fail_event.set()
+                            continue
+
+                        if stop_flag():
+                            cleanup_prepared(prepared)
+                            continue
+
+                        self.slice_manager.set_slice_status(
+                            slice_index, SliceStatus.TRANSCODED
+                        )
+                        heapq.heappush(ready_heap, (task_i, slice_index, prepared))
+                    elif fut in active_api:
+                        slice_index, _prepared = active_api.pop(fut)
+                        try:
+                            ok = fut.result()
+                            if not ok and not self.stop_requested:
+                                self._fail_event.set()
+                        except Exception as e:
+                            self.log_signal.emit(slice_index, f"API error: {e}")
+                            self.slice_manager.set_slice_status(
+                                slice_index, SliceStatus.FAILURE
+                            )
+                            self._fail_event.set()
+
+            if stop_flag():
+                for fut, (_task_i, slice_index) in list(active_prepare.items()):
+                    if fut.cancel():
+                        self.slice_manager.set_slice_status(
+                            slice_index, SliceStatus.SELECTED
+                        )
+                for fut, (slice_index, prepared) in list(active_api.items()):
+                    if fut.cancel():
+                        cleanup_prepared(prepared)
+                        if self.stop_requested:
+                            self.slice_manager.set_slice_status(
+                                slice_index, SliceStatus.SELECTED
+                            )
+                while ready_heap:
+                    _task_i, slice_index, prepared = heapq.heappop(ready_heap)
+                    cleanup_prepared(prepared)
+                    if self.stop_requested:
+                        self.slice_manager.set_slice_status(
+                            slice_index, SliceStatus.SELECTED
+                        )
+                for fut in list(active_prepare.keys()):
+                    if not fut.cancelled():
+                        try:
+                            prepared = fut.result()
+                        except Exception:
+                            prepared = None
+                        cleanup_prepared(prepared)
+
+        any_fail = self._fail_event.is_set()
         if self.stop_requested:
             self.log_signal.emit(MAIN_TAB_INDEX, "Transcription stopped by user")
             self.finished_signal.emit(False, self.last_successful_result_dir or "")
@@ -1094,8 +1154,23 @@ class TranscriptionThread(QThread):
         )
         return prepared
 
+    @staticmethod
+    def _cleanup_prepared(prepared):
+        if not prepared or not isinstance(prepared, dict):
+            return
+        audio_seg = prepared.get("audio_segment")
+        if audio_seg is None:
+            return
+        try:
+            seg_path = Path(audio_seg)
+            if seg_path.exists():
+                seg_path.unlink()
+        except Exception:
+            pass
+
     def _api_one(self, slice_index, prepared, stop_flag):
         if stop_flag():
+            self._cleanup_prepared(prepared)
             return False
         self.slice_manager.set_slice_status(slice_index, SliceStatus.TRANSCRIBING)
         result = self.transcriber.transcribe_prepared(

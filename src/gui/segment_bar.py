@@ -1,8 +1,8 @@
 from PyQt5.QtWidgets import (QFrame, QToolTip, QMenu, QWidgetAction, 
                            QLabel, QPushButton, QLineEdit, QHBoxLayout, 
                            QVBoxLayout, QWidget)
-from PyQt5.QtCore import Qt, QRectF, QEvent, pyqtSignal
-from PyQt5.QtGui import QPainter, QPen, QColor, QFont
+from PyQt5.QtCore import Qt, QRectF, QEvent, QTimer, pyqtSignal
+from PyQt5.QtGui import QPainter, QPainterPath, QPen, QColor, QFont
 from .draggable_label import DraggableLabel
 from .styles.style_manager import get_segment_bar_combined_stylesheet
 from .slice_manager import SliceManager, SliceStatus
@@ -39,6 +39,14 @@ class SegmentBar(QFrame):
         # Transcoding information
         self.needs_transcoding = False
         self.target_bitrate = 0
+
+        # Indeterminate loading state (used during async media probing)
+        self._loading = False
+        self._loading_message = "Loading..."
+        self._loading_phase = 0.0
+        self._loading_timer = QTimer(self)
+        self._loading_timer.setInterval(50)
+        self._loading_timer.timeout.connect(self._on_loading_tick)
         
     # def get_hms_editor_stylesheet(self):
     #     return """
@@ -103,7 +111,32 @@ class SegmentBar(QFrame):
     #         }
     #     """
 
+    def set_loading(self, loading: bool, message: str = "Loading..."):
+        """Show or hide an indeterminate loading bar while media metadata is probed."""
+        self._loading = bool(loading)
+        self._loading_message = message or "Loading..."
+        if self._loading:
+            self.hovered_segment = -1
+            self._loading_phase = 0.0
+            if not self._loading_timer.isActive():
+                self._loading_timer.start()
+        else:
+            if self._loading_timer.isActive():
+                self._loading_timer.stop()
+        self.update()
+
+    def is_loading(self) -> bool:
+        return self._loading
+
+    def _on_loading_tick(self):
+        self._loading_phase = (self._loading_phase + 0.03) % 1.0
+        self.update()
+
     def set_segments(self, segments, needs_transcoding=False, target_bitrate=0):
+        if self._loading:
+            self._loading = False
+            if self._loading_timer.isActive():
+                self._loading_timer.stop()
         self.segments = segments
         self.needs_transcoding = needs_transcoding
         self.target_bitrate = target_bitrate
@@ -209,6 +242,9 @@ class SegmentBar(QFrame):
 
     def paintEvent(self, event):
         super().paintEvent(event)
+        if self._loading:
+            self._paint_loading(event)
+            return
         if not self.segments:
             return
 
@@ -353,8 +389,38 @@ class SegmentBar(QFrame):
         
         painter.restore()
 
+    def _paint_loading(self, event):
+        """Render a simple sliding indeterminate highlight and label while probing."""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        width = self.width()
+        height = self.height()
+        track_rect = QRectF(2, 5, max(0, width - 4), max(0, height - 10))
+
+        clip_path = QPainterPath()
+        clip_path.addRoundedRect(track_rect, 5, 5)
+        painter.save()
+        painter.setClipPath(clip_path)
+
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#e6e6e6"))
+        painter.drawRoundedRect(track_rect, 5, 5)
+
+        bar_w = max(24.0, track_rect.width() * 0.30)
+        bar_x = track_rect.left() - bar_w + self._loading_phase * (track_rect.width() + bar_w)
+        bar_rect = QRectF(bar_x, track_rect.top(), bar_w, track_rect.height())
+        painter.setBrush(QColor(255, 165, 0, 160))
+        painter.drawRoundedRect(bar_rect, 5, 5)
+        painter.restore()
+
+        painter.setPen(QColor("#333333"))
+        font = QFont(self.font())
+        font.setPointSize(max(8, font.pointSize() - 1) if font.pointSize() > 0 else 9)
+        painter.setFont(font)
+        painter.drawText(track_rect, Qt.AlignCenter, self._loading_message)
+
     def mouseMoveEvent(self, event):
-        if not self.segments:
+        if self._loading or not self.segments:
             return
 
         total_duration = sum(duration for _, duration in self.segments)
@@ -438,7 +504,7 @@ class SegmentBar(QFrame):
         #   Manually edit transcription start time for one segment
         #   Control slice status (reset to idle / select slice)
         #   Control audio perturbation for cache bypass
-        if self.mode != "transcription":
+        if self._loading or self.mode != "transcription":
             return
             
         # Get segment index under cursor
