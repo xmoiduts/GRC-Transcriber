@@ -179,7 +179,10 @@ def build_launch_spec(
     if not exe:
         raise FileNotFoundError(f"Executable not found in PATH: {tool.command}")
 
-    expanded_args = expand_args(tool.args, result_dir)
+    # Normalize to an absolute path so relative paths (e.g. ./transcription_result/proj)
+    # are never resolved a second time relative to cwd by the launched tool.
+    abs_result_dir = os.path.abspath(result_dir)
+    expanded_args = expand_args(tool.args, abs_result_dir)
     plat = platform or sys.platform
 
     if tool.terminal:
@@ -188,13 +191,13 @@ def build_launch_spec(
             creationflags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
             return LaunchSpec(
                 argv=[exe, *expanded_args],
-                cwd=result_dir,
+                cwd=abs_result_dir,
                 creationflags=creationflags,
             )
 
         # NOTE: macOS / Linux terminal launch paths are unvalidated (dev environment is Windows-only).
         if plat == "darwin":
-            shell_cmd = f"cd {shlex.quote(result_dir)} && {shlex.join([exe, *expanded_args])}"
+            shell_cmd = f"cd {shlex.quote(abs_result_dir)} && {shlex.join([exe, *expanded_args])}"
             escaped = shell_cmd.replace("\\", "\\\\").replace('"', '\\"')
             return LaunchSpec(
                 argv=[
@@ -204,24 +207,24 @@ def build_launch_spec(
                     "-e",
                     'tell application "Terminal" to activate',
                 ],
-                cwd=result_dir,
+                cwd=abs_result_dir,
                 creationflags=0,
             )
 
         # NOTE: macOS / Linux terminal launch paths are unvalidated (dev environment is Windows-only).
         for term_name, flag_builder in (
             ("x-terminal-emulator", lambda cmd: ["x-terminal-emulator", "-e", *cmd]),
-            ("gnome-terminal", lambda cmd: ["gnome-terminal", "--working-directory", result_dir, "--", *cmd]),
-            ("konsole", lambda cmd: ["konsole", "--workdir", result_dir, "-e", *cmd]),
+            ("gnome-terminal", lambda cmd: ["gnome-terminal", "--working-directory", abs_result_dir, "--", *cmd]),
+            ("konsole", lambda cmd: ["konsole", "--workdir", abs_result_dir, "-e", *cmd]),
             ("xterm", lambda cmd: ["xterm", "-e", *cmd]),
         ):
             term_path = shutil.which(term_name)
             if term_path:
                 argv = flag_builder([exe, *expanded_args])
                 argv[0] = term_path
-                return LaunchSpec(argv=argv, cwd=result_dir, creationflags=0)
+                return LaunchSpec(argv=argv, cwd=abs_result_dir, creationflags=0)
 
-        return LaunchSpec(argv=[exe, *expanded_args], cwd=result_dir, creationflags=0)
+        return LaunchSpec(argv=[exe, *expanded_args], cwd=abs_result_dir, creationflags=0)
 
     creationflags = 0
     if plat == "win32" and exe.lower().endswith((".cmd", ".bat")):
@@ -230,7 +233,7 @@ def build_launch_spec(
 
     return LaunchSpec(
         argv=[exe, *expanded_args],
-        cwd=result_dir,
+        cwd=abs_result_dir,
         creationflags=creationflags,
     )
 

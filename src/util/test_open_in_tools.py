@@ -156,6 +156,19 @@ class TestBuildLaunchSpec(unittest.TestCase):
         expected_flag = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
         self.assertEqual(spec.creationflags, expected_flag)
 
+    def test_relative_result_dir_is_normalized_to_abspath(self):
+        tool = OpenInTool(name="VSCode", command="code", args=["{dir}"], terminal=False)
+        rel_dir = os.path.join("transcription_result", "subtitle_proj")
+        expected_abs = os.path.abspath(rel_dir)
+        with mock.patch(
+            "src.util.open_in_tools.resolve_executable",
+            return_value=r"C:\VSCode\bin\code.cmd",
+        ):
+            spec = build_launch_spec(tool, rel_dir, platform="win32")
+
+        self.assertEqual(spec.cwd, expected_abs)
+        self.assertEqual(spec.argv, [r"C:\VSCode\bin\code.cmd", expected_abs])
+
     def test_missing_executable_raises_file_not_found(self):
         tool = OpenInTool(name="Missing", command="missing_bin_123")
         with mock.patch("src.util.open_in_tools.resolve_executable", return_value=None):

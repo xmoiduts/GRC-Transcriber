@@ -107,12 +107,13 @@ class WhisperTranscriber:
         
         return True
 
-    def get_result_dir_for(self, input_file: str | Path) -> str:
-        """Compute (and create) the sanitized result directory for an input file."""
+    def get_result_dir_for(self, input_file: str | Path, create: bool = True) -> str:
+        """Compute (and optionally create) the sanitized result directory for an input file."""
         input_path = Path(input_file).resolve()
         safe_file_stem = self._sanitize_filename(input_path.stem)
         result_dir = self.result_dir / safe_file_stem
-        result_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            result_dir.mkdir(parents=True, exist_ok=True)
         return str(result_dir)
 
     def prepare_audio_segment(

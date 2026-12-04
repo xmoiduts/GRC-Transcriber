@@ -15,3 +15,4 @@ desktop.ini
 *.docx
 # local translation background notes, read by agent only; history kept by OneDrive
 context-cards/
+gui-state/transcription/open-in-usage.yaml

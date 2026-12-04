@@ -734,13 +734,8 @@ class TranscriptionNewTab(TabInterface):
             return
         try:
             launch_open_in_tool(tool, result_dir)
+            # Persist usage count only; button order stays stable until next launch.
             self._open_in_usage_store.record_use(tool.name)
-            if tool in self._undetected_open_in_tools:
-                self._undetected_open_in_tools.remove(tool)
-                tool.available = True
-                if tool not in self._available_open_in_tools:
-                    self._available_open_in_tools.append(tool)
-            self._rebuild_open_in_toolbar()
         except FileNotFoundError:
             self.log_view.append_log(
                 MAIN_TAB_INDEX,
@@ -752,18 +747,34 @@ class TranscriptionNewTab(TabInterface):
             )
 
     def _get_result_directory(self):
-        if not self.last_result_dir:
+        candidate_dir = None
+        if self.file_path:
+            try:
+                candidate_dir = self.transcriber.get_result_dir_for(
+                    self.file_path, create=False
+                )
+            except Exception as e:
+                self.log_view.append_log(
+                    MAIN_TAB_INDEX, f"Failed to resolve result directory: {e}"
+                )
+                return None
+        elif self.last_result_dir:
+            candidate_dir = self.last_result_dir
+
+        if not candidate_dir:
             self.log_view.append_log(
                 MAIN_TAB_INDEX,
-                "Result directory not available. Please run a transcription first.",
+                "Result directory not available. Please select a media file or run a transcription first.",
             )
             return None
-        if not os.path.exists(self.last_result_dir):
+        candidate_dir = os.path.abspath(candidate_dir)
+        if not os.path.isdir(candidate_dir):
             self.log_view.append_log(
-                MAIN_TAB_INDEX, f"Directory not found: {self.last_result_dir}"
+                MAIN_TAB_INDEX, f"Directory not found: {candidate_dir}"
             )
             return None
-        return self.last_result_dir
+        self.last_result_dir = candidate_dir
+        return candidate_dir
 
     def transcription_finished(self, success, result_dir=""):
         if success and result_dir:
