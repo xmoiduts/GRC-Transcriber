@@ -42,6 +42,13 @@ from src.transcriber_core.audio_size_checker import (
 from .flying_message import show_flying_message
 from .util.add_zero_wide_char_to_str import add_zero_wide_char_to_str
 from .styles.style_manager import get_dropdown_stylesheet
+from src.util.open_in_tools import (
+    OpenInTool,
+    OpenInUsageStore,
+    load_open_in_tools,
+    probe_open_in_tools,
+    launch_open_in_tool,
+)
 import os
 import sys
 import subprocess
@@ -207,7 +214,24 @@ class AudioSizeCheckThread(QThread):
         self.finished_signal.emit(summary)
 
 
+class ToolProbeThread(QThread):
+    """Background thread probing configured 'Open In' executables without blocking UI."""
+
+    probed_signal = pyqtSignal(list, list)
+
+    def __init__(self, tools, parent=None):
+        super().__init__(parent)
+        self._tools = list(tools)
+
+    def run(self):
+        available, undetected = probe_open_in_tools(self._tools)
+        self.probed_signal.emit(available, undetected)
+
+
 class TranscriptionNewTab(TabInterface):
+    MAX_DIRECT_OPEN_IN_TOOLS = 3
+    HIDE_MORE_WHEN_EMPTY = True
+
     def __init__(self):
         super().__init__("Transcription New")
         self.transcriber = WhisperTranscriber()
@@ -218,6 +242,12 @@ class TranscriptionNewTab(TabInterface):
         self.perturbation_seed = None
         self.preserve_audio_clips = False
         self.dry_run = False
+        self._open_in_usage_store = OpenInUsageStore()
+        self._available_open_in_tools = []
+        self._overflow_open_in_tools = []
+        self._undetected_open_in_tools = []
+        self._open_in_buttons = []
+        self._tool_probe_thread = None
         self.init_ui()
         self.file_path = None
         self.duration = None
@@ -235,13 +265,14 @@ class TranscriptionNewTab(TabInterface):
         self.soft_limit = soft
         self.hard_limit = hard
         self.min_transcode_bitrate = min_br
+        self._start_open_in_tool_probe()
 
     def _load_config(self):
         try:
-            with open("config.yaml", "r") as f:
+            with open("config.yaml", "r", encoding="utf-8") as f:
                 import yaml
 
-                return yaml.safe_load(f)
+                return yaml.safe_load(f) or {}
         except Exception as e:
             print(f"Error loading config: {e}")
             return {}
@@ -321,18 +352,22 @@ class TranscriptionNewTab(TabInterface):
         self.log_view = GroupedLogView()
         middle_section.addWidget(self.log_view)
 
-        # External tool button bar (shown when transcription starts)
+        # External tool button bar (shown immediately upon entering the tab)
         self.tool_bar = QHBoxLayout()
         self.open_dir_btn = QPushButton("Open Result Dir")
-        self.open_vscode_btn = QPushButton("Open in VSCode")
-        self.open_cursor_btn = QPushButton("Open in Cursor")
-        for btn in (self.open_dir_btn, self.open_vscode_btn, self.open_cursor_btn):
-            btn.hide()
-            self.tool_bar.addWidget(btn)
-        self.tool_bar.addStretch()
         self.open_dir_btn.clicked.connect(self.open_result_directory)
-        self.open_vscode_btn.clicked.connect(self.open_in_vscode)
-        self.open_cursor_btn.clicked.connect(self.open_in_cursor)
+        self.tool_bar.addWidget(self.open_dir_btn)
+
+        self.open_in_buttons_layout = QHBoxLayout()
+        self.open_in_buttons_layout.setContentsMargins(0, 0, 0, 0)
+        self.tool_bar.addLayout(self.open_in_buttons_layout)
+
+        self.more_tools_btn = QPushButton("More...")
+        self.more_tools_btn.clicked.connect(self.show_more_tools_menu)
+        self.more_tools_btn.hide()
+        self.tool_bar.addWidget(self.more_tools_btn)
+
+        self.tool_bar.addStretch()
 
         bottom_section = QHBoxLayout()
         provider_label = QLabel("Provider:")
@@ -553,10 +588,8 @@ class TranscriptionNewTab(TabInterface):
                         slice_idx, s.start_time, s.duration
                     )
 
-            # Show tool bar immediately with precomputed result dir
+            # Precompute result dir so external tool buttons can open it immediately
             self.last_result_dir = self.transcriber.get_result_dir_for(self.file_path)
-            for btn in (self.open_dir_btn, self.open_vscode_btn, self.open_cursor_btn):
-                btn.show()
 
             all_slices, all_offsets = slice_manager.get_legacy_format()
             slices_for_transcription = [
@@ -617,41 +650,103 @@ class TranscriptionNewTab(TabInterface):
         except Exception as e:
             self.log_view.append_log(MAIN_TAB_INDEX, f"Error opening directory: {e}")
 
-    def open_in_vscode(self):
-        result_dir = self._get_result_directory()
-        if not result_dir:
+    def _start_open_in_tool_probe(self):
+        configured_tools = load_open_in_tools(self.config)
+        if not configured_tools:
+            self._on_open_in_tools_probed([], [])
             return
-        try:
-            subprocess.run(
-                ["code", "."],
-                cwd=result_dir,
-                check=True,
-                shell=True,
-                capture_output=True,
-                text=True,
-            )
-        except FileNotFoundError:
-            self.log_view.append_log(MAIN_TAB_INDEX, "VSCode not found in system PATH")
-        except Exception as e:
-            self.log_view.append_log(MAIN_TAB_INDEX, f"Error opening VSCode: {e}")
+        self._tool_probe_thread = ToolProbeThread(configured_tools, parent=self)
+        self._tool_probe_thread.probed_signal.connect(self._on_open_in_tools_probed)
+        self._tool_probe_thread.start()
 
-    def open_in_cursor(self):
+    def _on_open_in_tools_probed(self, available_tools, undetected_tools):
+        self._available_open_in_tools = list(available_tools)
+        self._undetected_open_in_tools = list(undetected_tools)
+        self._rebuild_open_in_toolbar()
+
+    def _rebuild_open_in_toolbar(self):
+        while self.open_in_buttons_layout.count():
+            item = self.open_in_buttons_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._open_in_buttons = []
+
+        direct_tools, overflow_tools = (
+            self._open_in_usage_store.partition_available_tools(
+                self._available_open_in_tools,
+                max_direct=self.MAX_DIRECT_OPEN_IN_TOOLS,
+            )
+        )
+        self._overflow_open_in_tools = overflow_tools
+
+        for tool in direct_tools:
+            btn = QPushButton(tool.name)
+            btn.setToolTip(tool.resolved_path or tool.command)
+            btn.clicked.connect(lambda _checked=False, t=tool: self.open_with_tool(t))
+            self.open_in_buttons_layout.addWidget(btn)
+            self._open_in_buttons.append(btn)
+
+        has_more_items = bool(
+            self._overflow_open_in_tools or self._undetected_open_in_tools
+        )
+        self.more_tools_btn.setVisible(has_more_items or not self.HIDE_MORE_WHEN_EMPTY)
+
+    def show_more_tools_menu(self):
+        menu = QMenu(self)
+        menu.setToolTipsVisible(True)
+
+        for tool in self._overflow_open_in_tools:
+            action = QAction(tool.name, self)
+            action.setToolTip(tool.resolved_path or tool.command)
+            action.triggered.connect(
+                lambda _checked=False, t=tool: self.open_with_tool(t)
+            )
+            menu.addAction(action)
+
+        if self._overflow_open_in_tools and self._undetected_open_in_tools:
+            menu.addSeparator()
+
+        for tool in self._undetected_open_in_tools:
+            action = QAction(tool.name, self)
+            action.setToolTip(f"Not found in PATH: {tool.probe_target}")
+            action.triggered.connect(
+                lambda _checked=False, t=tool: self.open_with_tool(t)
+            )
+            menu.addAction(action)
+
+        if not self._overflow_open_in_tools and not self._undetected_open_in_tools:
+            empty_action = QAction("All configured tools are shown", self)
+            empty_action.setEnabled(False)
+            menu.addAction(empty_action)
+
+        global_pos = self.more_tools_btn.mapToGlobal(
+            self.more_tools_btn.rect().bottomLeft()
+        )
+        menu.exec_(global_pos)
+
+    def open_with_tool(self, tool: OpenInTool):
         result_dir = self._get_result_directory()
         if not result_dir:
             return
         try:
-            subprocess.run(
-                ["cursor", "."],
-                cwd=result_dir,
-                check=True,
-                shell=True,
-                capture_output=True,
-                text=True,
-            )
+            launch_open_in_tool(tool, result_dir)
+            self._open_in_usage_store.record_use(tool.name)
+            if tool in self._undetected_open_in_tools:
+                self._undetected_open_in_tools.remove(tool)
+                tool.available = True
+                if tool not in self._available_open_in_tools:
+                    self._available_open_in_tools.append(tool)
+            self._rebuild_open_in_toolbar()
         except FileNotFoundError:
-            self.log_view.append_log(MAIN_TAB_INDEX, "Cursor not found in system PATH")
+            self.log_view.append_log(
+                MAIN_TAB_INDEX,
+                f"{tool.name}: executable not found in system PATH ({tool.command})",
+            )
         except Exception as e:
-            self.log_view.append_log(MAIN_TAB_INDEX, f"Error opening Cursor: {e}")
+            self.log_view.append_log(
+                MAIN_TAB_INDEX, f"Error launching {tool.name}: {e}"
+            )
 
     def _get_result_directory(self):
         if not self.last_result_dir:

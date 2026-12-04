@@ -106,3 +106,10 @@ class ConfigManager:
         config.setdefault('parallel_min_duration_seconds', 900)
         config.setdefault('auto_slice_parallel_workers', config['parallel_workers'])
         return config
+
+    def get_open_in_config(self) -> list:
+        """Get configured 'Open In' external tool entries (empty list if omitted)."""
+        raw = self._config.get('open_in')
+        if raw is None:
+            raw = self._config.get('open-in')
+        return list(raw) if isinstance(raw, list) else []

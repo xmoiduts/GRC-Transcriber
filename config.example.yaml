@@ -414,3 +414,38 @@ thinking-level-schemes:
 paths:
   tmp_dir: "./tmp_audio_segments"
   result_dir: "./transcription_result"
+
+# Configurable external tools shown in the Transcription tab's "Open In" toolbar.
+# Built-in "Open Result Dir" is always shown first; omit or leave empty if you only need it.
+# Fields per entry:
+#   name:     Display label on the toolbar button / More... menu item
+#   command:  Executable name in PATH or absolute path to the binary
+#   args:     Argument list (or string suffix); supports {dir} / {workspace} placeholders.
+#             Defaults to ["."] when terminal=false, or [] when terminal=true (cwd is set to result_dir).
+#   terminal: (optional, default false) Set true for CLI tools so they launch in a new terminal at result_dir.
+#   check:    (optional) Override executable probed at startup (defaults to command).
+open_in:
+  - name: "Open in VSCode"
+    command: "code"
+    args: ["{dir}"]
+  - name: "Open in Cursor IDE"
+    # --classic enters IDE mode (without it, Cursor defaults to agent mode)
+    command: "cursor"
+    args: ["--classic", "{dir}"]
+  - name: "Open in Grok Build"
+    # Cursor renamed to Grok Build (terminal launcher: `grok`); --classic support unconfirmed
+    command: "grok"
+    args: ["{dir}"]
+  - name: "Open in Codex"
+    command: "codex"
+    args: []
+    terminal: true
+  - name: "Open in Claude Code"
+    command: "claude"
+    args: []
+    terminal: true
+  # Example with explicit executable path and custom startup probe:
+  # - name: "Open in Windows Terminal (Codex)"
+  #   command: "wt"
+  #   args: ["-d", "{dir}", "codex"]
+  #   check: "codex"
