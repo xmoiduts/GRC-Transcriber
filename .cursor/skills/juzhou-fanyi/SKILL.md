@@ -2,7 +2,8 @@
 name: juzhou-fanyi
 description: >-
   句轴翻译：将媒体工程目录中的句轴原文.txt（带起止秒数的听译分段）译为中文句轴，并参考
-  context-cards/*.yaml。长稿由父 agent 硬分块，subagent 一次读完后按 resume 逐块续译。
+  context-cards/*.yaml。父 agent 不读原文、按行号硬分块；一次性预探查 subagent 选卡，
+  同一个翻译 subagent 一次读完全文后按 resume 逐块续译。
   Use when the user asks for 句轴翻译, translates 句轴原文,
   or produces 句轴译文 from timed ASR sentence-axis lines.
 ---
@@ -28,27 +29,78 @@ output to multiline code block.
 
 ## 工作流
 
-1. **背景**：读 git 根下 `context-cards/*.yaml`（相对媒体目录多为 `../../context-cards/`）。用内容检索/正则链读即可；文件可能非严格 YAML。按本场媒体人物/圈名选用相关卡片。
+1. **背景**：git 根下 `context-cards/*.yaml`（相对媒体目录多为 `../../context-cards/`）。用内容检索/正则链读即可；文件可能非严格 YAML。按本场媒体人物/圈名选用相关卡片。由预探查 subagent 选卡，父 agent 不亲自读卡片。
 2. **对齐审查**：先找当前目录的 `句轴原文_aligned.txt`（`cdgz-aligner` 产物）。存在则以它为原文；不存在则**停下**，用 AskQuestion 问用户：先跑 `cdgz-aligner`，还是直接用未对齐的 `句轴原文.txt` 翻译。用户回答前不开始翻译。
-3. **原文**：对选定的原文文件 **一次读完整文件**（勿分段 Read）。
-4. **翻译**：按上方角色与格式。短稿可放进一个 multiline code block。长稿改走下面的分块流程，译文只写入文件。
-5. **落盘**（若用户要文件）：写入同目录 `句轴译文.txt`，行形如 `{秒数} 译文`（或仅 `{秒数}` 的空轴行）。回复里只报本块起止行号/时间戳，不要把整块译文再贴进回复。
+3. **原文**：调用子agent对选定的原文文件 **一次读完整文件**（勿分段 Read）, 父agent不亲自阅读文件本体，但可以检查文件的字节数和行数。
+4. **翻译**：按照下面的翻译流程进行翻译，译文只写入文件。
+5. **落盘**：写入同目录 `句轴译文.txt`，每行格式形如 `{秒数} 译文`（或仅 `{秒数}` 的空轴行）。回复里只报本块起止行号/时间戳，不要把整块译文再贴进回复。
 
-### 长稿：父 agent 硬分块，同一 subagent 逐块续译
+### 主翻译流程：父 agent 凭空硬分块，同一 subagent 逐块续译
 
-长稿用这一方式。父 agent 与翻译 subagent 可以是不同模型。会话会随块数变长，这是预期的。
+**背景设定**： 
+- 父agent不碰大块文章以节省本就较小且昂贵的上下文（窗口,输入输出），指派subagent进行翻译。
+- 父 agent 与翻译 subagent 可以是不同模型。会话会随块数变长，这是在预料之内的。
+- 尽可能让同一个subagent分步完成所有chunk的翻译，以利用subagent的缓存、历史文风。
+- 全程只有一个翻译 subagent。Task 工具默认鼓励并发启动多个 agent，本 skill 不适用：不要按块并行派多个翻译 subagent，也不要每块新开一个。
+- 两个 subagent 都用 `generalPurpose`（要写文件）。只有用户指定模型时才传 `model`。
+- subagent 看不到用户消息和父 agent 的上下文。派遣 prompt 要写明原文、context-cards 与本 skill 的绝对路径，并告诉它：只读本 skill 的「角色与格式」「检索」「路径注意」「原文行形例」各节；它自己不再启动 subagent，也不走「无 Task 工具时的自动续译」。
 
-1. **硬分块**：父 agent 按原文行切块，每块数百行，只记下每块的起止行号。分块是以后注入的命令，不含正文。
-2. **一次加载**：启动一个翻译 subagent。译第一块之前，它一次按分块计划进行多步 Read，读完选定原文全文（勿在多步交互式执行中interleaved分段 Read），并读相关 `context-cards`。全文在这一步进入该会话。
-3. **第一块**：紧接着只译第 1 块，追加写入 `句轴译文.txt`，然后结束本轮。回复报告本块起止行号，并询问是否继续。不要开下一块。
-4. **后续块**：subagent 本轮结束后，父 agent 用 Task 的 `resume`（值为该 agent ID）往**同一会话**追加命令，直到最后一块。`resume` 时不要传 `model`。prompt 只有命令，例如「继续。翻译第 3 块，原文行 701–1050。正文已在会话中。」不要把原文或已完成的译文贴进 prompt。
-5. **收尾**：最后一块写入后，核对 `句轴译文.txt` 的行数与时间戳覆盖全文。
+**父 agent 预检**:
+父 agent 用 Shell 只取原文的行数和字符数，不输出正文。字符数可用 `(Get-Content -LiteralPath $f.FullName -Raw -Encoding UTF8).Length`，与 VS Code 的统计口径相近。超过 100000 字符则停下，用 AskQuestion 问用户是否仍让 subagent 一次读完全文。本skill暂不指定超超长文本的阅读方式。
+同目录已有 `句轴译文.txt` 时也先问用户：续译还是重来。
 
-正在跑的会话不能写入。`resume` 只在该轮结束后生效。subagent 必须自己结束本轮并问是否继续，父 agent 收到完成通知后再注入下一块。
+**派遣预探查subagent**:
+> 此处的subagent不进行翻译，且为一次性使用，不参与后续翻译。
+父agent拉起subagent 1, 要求其一次 Read 读完全文，再在 git 根 `context-cards/` 下用检索/正则链读找出与本场人物、圈名相关的卡片。
+子agent只返回适配的context-cards的文件名列表（可各附一句理由），不返回原文摘录。
+父agent要接收context-cards的文件名列表，之后不再 `resume` subagent 1。
 
-### 无人注入时的自动续译
+**硬分块**:
+父 agent 只凭行数切块，每块约 250–350 行，只记起止行号，不看正文。分块计划不一次性交给 subagent 2，而是每轮注入一块。
 
-仅当翻译就发生在当前会话、没有父 agent 用 `resume` 注入时：按约数百行译完一块并追加写入 `句轴译文.txt`，结束本 turn，下一 turn 自动继续，直到原文耗尽。续译前核对文件末段与原文对齐。有父 agent 时不要自动开下一块。
+**初始化翻译subagent**:
+父agent拉起subagent 2, 要求其一次 Read 读完全文（不要按块分段 Read），并加载subagent 1返回的context-cards。全文在这一步进入该会话，后续各块都复用它。
+  > 虽然这样做原文被读了两遍，且就算加载所有各行各业的context-cards也便宜，deepseek缓存更是1/50的便宜，但我就是要排除无关context干扰。
+同一个派遣 prompt 里给出第 1 块的行号区间，读完即译第 1 块。
+
+派遣时用前台运行（`run_in_background: false`），父 agent 阻塞到 subagent 2 本轮结束，直接拿到完成通知。若处于 Multitask 模式必须后台运行，父 agent 就结束自己本轮，等系统通知 subagent 2 完成后再继续，不要轮询。
+
+**翻译subagent逐块翻译**:
+父agent每次向subagent 2发送一块分块计划；
+subagent 2按照分块计划翻译对应的块，追加写入句轴译文.txt文件。块尾可在前后几行内挪到自然断句处。写入完成后，subagent 2 结束本轮，以回复作为完成通知，不开下一块。完成通知只含：
+- 本块实际覆盖的原文起止行号与起止时间戳；
+- 本次写入的译文行数（含空轴行）；
+- 拿不准的专名，每个一行写原文写法与采用的译法，没有就省略。
+
+不贴译文，也不贴原文。
+
+**后续块**:
+父 agent 收到完成通知后，用 Task 的 `resume`（值为 subagent 2 的 agent ID）往同一会话注入下一块，起点为上一块实际止行 +1，直到最后一块。`resume` 时不传 `model`。prompt 只有命令，例如「继续。翻译第 3 块，原文行 701–1050。正文已在会话中。」不要把原文或已完成的译文贴进 prompt。
+subagent 2 仍在运行时 `resume` 会失败；不要用 `interrupt` 抢着注入。
+
+**收尾**:
+最后一块写入后，父 agent 用 Shell 只比对两个文件的时间戳列，输出两边行数和缺失的时间戳，不打印译文：
+
+```powershell
+$src = Get-Content -LiteralPath $srcFile.FullName -Encoding UTF8 | Where-Object { $_ } | ForEach-Object { ($_ -split ' ')[0] }
+$dst = Get-Content -LiteralPath $dstFile.FullName -Encoding UTF8 | Where-Object { $_ } | ForEach-Object { ($_ -split ' ')[0] }
+"src=$($src.Count) dst=$($dst.Count)"; Compare-Object $src $dst | Select-Object -First 20
+```
+
+有缺失或多余时，`resume` subagent 2 只修这些行。
+
+### subagent 选型偏好
+**在有人值守时**：
+ask user to input model name hints.
+
+**用户的偏好** as of 2026.11:
+探查agent: deepseek flash
+翻译agent: gemini flash // 备注： hydrogen -> flash, argon -> pro, carbon -> pro+
+
+
+### 无 Task 工具时的自动续译
+
+仅当当前环境无法派遣 subagent（工具列表里没有 Task）时，由当前 agent 自己翻译：按约数百行译完一块并追加写入 `句轴译文.txt`，结束本 turn，下一 turn 自动继续，直到原文耗尽。续译前核对文件末段与原文对齐。作为 subagent 被派遣时不要走这一节。
 
 ### 检索
 
