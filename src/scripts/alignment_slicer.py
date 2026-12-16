@@ -44,7 +44,6 @@ import argparse
 import csv
 import math
 import os
-import re
 import subprocess
 import sys
 from dataclasses import dataclass, replace
@@ -54,13 +53,11 @@ if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
 from util.text_metrics import calc_length  # noqa: E402
+from util.axis_line import AxisLine, format_axis_line, parse_axis_line, with_speaker  # noqa: E402
 
 # A sentence longer than this is treated as a corrupted end timestamp and is
 # clamped to the next sentence's start for all time arithmetic.
 MAX_SENTENCE_SEC = 60.0
-
-_LINE_RE = re.compile(r"^\{([\d.]+)\}\s*\{([\d.]+)\}\s*(.*)$")
-
 
 @dataclass(frozen=True)
 class SentenceLine:
@@ -73,6 +70,8 @@ class SentenceLine:
     end: float
     text: str
     defect: str = ""
+    tags: tuple[str, ...] = ()
+    active_speaker: str | None = None
 
     @property
     def reliable(self) -> bool:
@@ -119,20 +118,24 @@ class Chunk:
 def parse_sentence_axis(path: str) -> list[SentenceLine]:
     """Read a sentence-axis file. Timestamp strings are kept verbatim."""
     lines: list[SentenceLine] = []
+    speaker = None
 
     with open(path, "r", encoding="utf-8") as f:
         for lineno, raw in enumerate(f, 1):
-            m = _LINE_RE.match(raw.strip())
-            if not m:
+            row = parse_axis_line(raw.lstrip("\ufeff"))
+            if row.start is None or row.end is None:
                 continue
+            speaker = row.speaker or speaker
             lines.append(
                 SentenceLine(
                     lineno=lineno,
-                    start_str=m.group(1),
-                    end_str=m.group(2),
-                    start=float(m.group(1)),
-                    end=float(m.group(2)),
-                    text=m.group(3).strip(),
+                    start_str=row.start_token[1:-1],
+                    end_str=row.end_token[1:-1],
+                    start=row.start,
+                    end=row.end,
+                    text=row.text,
+                    tags=row.tags,
+                    active_speaker=speaker,
                 )
             )
 
@@ -445,8 +448,12 @@ def output_stem(prefix: str, index: int, spec: CutSpec) -> str:
 def chunk_text(lines: list[SentenceLine], segment: Segment, stamped: bool = False) -> str:
     """The sentences a chunk contains, one per line, copied verbatim."""
     body = []
-    for ln in lines[segment.first : segment.last + 1]:
-        body.append(f"{{{ln.start_str}}} {{{ln.end_str}}} {ln.text}" if stamped else ln.text)
+    for index, ln in enumerate(lines[segment.first : segment.last + 1]):
+        row = AxisLine(ln.text, f"{{{ln.start_str}}}" if stamped else "",
+                       f"{{{ln.end_str}}}" if stamped else "", ln.tags)
+        if index == 0 and not row.speaker and ln.active_speaker:
+            row = with_speaker(row, ln.active_speaker)
+        body.append(format_axis_line(row))
     return "\n".join(body) + "\n"
 
 

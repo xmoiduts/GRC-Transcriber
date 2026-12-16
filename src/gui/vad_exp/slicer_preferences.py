@@ -4,6 +4,8 @@ from pathlib import Path
 
 import yaml
 
+from src.vad.auto_slicer import SLICE_LENGTH_PRESETS
+
 
 class VadSlicerPreferences:
     STORAGE_DIR = Path("gui-state") / "vad-slicer"
@@ -22,12 +24,12 @@ class VadSlicerPreferences:
 
         slice_length = data.get("slice_length", {})
         preset = slice_length.get("preset")
-        if preset in {"~10min", "<3min", "<1min", "<30s"}:
+        if isinstance(preset, str) and preset in SLICE_LENGTH_PRESETS:
             return preset
         return self.DEFAULT_PRESET
 
     def save_slice_length_preset(self, preset: str):
-        if preset not in {"~10min", "<3min", "<1min", "<30s"}:
+        if preset not in SLICE_LENGTH_PRESETS:
             return
         data = {
             "version": 1,
@@ -35,10 +37,8 @@ class VadSlicerPreferences:
                 "preset": preset,
             },
             "lookaround": {
-                "~10min": {"before_seconds": 60, "after_seconds": 60},
-                "<3min": {"before_seconds": 60, "after_seconds": 0},
-                "<1min": {"before_seconds": 30, "after_seconds": 0},
-                "<30s": {"before_seconds": 30, "after_seconds": 0},
+                label: {"before_seconds": spec.lookbehind_seconds, "after_seconds": spec.lookahead_seconds}
+                for label, spec in SLICE_LENGTH_PRESETS.items()
             },
         }
         try:

@@ -5,10 +5,11 @@ Uses the google-genai SDK as demonstrated in the reference project (anime-pv-ocr
 Supports streaming responses and custom base URLs for proxy endpoints.
 """
 
+from pathlib import Path
 from typing import Optional, Generator, Callable, Dict, Any
 
 from .base import ChatProvider, ChatResponse
-from ..data_types import ChatThread
+from ..data_types import ChatThread, MediaAttachment
 from ..model_resolver import ResolvedModelConfig
 from ..thinking_resolver import resolve_thinking
 
@@ -24,6 +25,25 @@ class GeminiProvider(ChatProvider):
     def __init__(self, config: ResolvedModelConfig):
         super().__init__(config)
         self._client = None
+
+    AUDIO_MIME_TYPES = frozenset({
+        "audio/mpeg", "audio/mp4", "audio/aac", "audio/wav", "audio/ogg",
+    })
+
+    @staticmethod
+    def _usage(metadata) -> dict:
+        if not metadata:
+            return {}
+        prompt = getattr(metadata, "prompt_token_count", 0) or 0
+        completion = getattr(metadata, "candidates_token_count", 0) or 0
+        thoughts = getattr(metadata, "thoughts_token_count", 0) or 0
+        return {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "thought_tokens": thoughts,
+            "cached_tokens": getattr(metadata, "cached_content_token_count", 0) or 0,
+            "total_tokens": getattr(metadata, "total_token_count", 0) or prompt + completion + thoughts,
+        }
     
     def _get_client(self):
         """Lazy initialize the Gemini client."""
@@ -76,22 +96,19 @@ class GeminiProvider(ChatProvider):
             
             # Extract content
             content = ""
+            thought_text = ""
             if response.candidates:
-                for cand in response.candidates:
+                for cand in response.candidates[:1]:
                     if cand.content and cand.content.parts:
                         for part in cand.content.parts:
                             if hasattr(part, 'text') and part.text:
-                                content += part.text
+                                if getattr(part, "thought", False):
+                                    thought_text += part.text
+                                else:
+                                    content += part.text
             
             # Usage
-            usage = {}
-            if response.usage_metadata:
-                usage = {
-                    "prompt_tokens": response.usage_metadata.prompt_token_count or 0,
-                    "completion_tokens": response.usage_metadata.candidates_token_count or 0,
-                    "total_tokens": (response.usage_metadata.prompt_token_count or 0) + 
-                                   (response.usage_metadata.candidates_token_count or 0),
-                }
+            usage = self._usage(response.usage_metadata)
             
             finish_reason = None
             if response.candidates and response.candidates[0].finish_reason:
@@ -104,6 +121,7 @@ class GeminiProvider(ChatProvider):
                 finish_reason=finish_reason,
                 usage=usage,
                 raw_response=response,
+                thought_text=thought_text,
             )
             
         except Exception as e:
@@ -127,30 +145,34 @@ class GeminiProvider(ChatProvider):
         config = self._build_config(temperature, max_tokens, system_instruction, request_options=request_options)
         
         full_content = ""
+        thought_text = ""
+        on_thought = (request_options or {}).get("on_thought")
         usage = {}
         finish_reason = None
+        stream = None
         
         try:
-            for chunk in client.models.generate_content_stream(
+            stream = client.models.generate_content_stream(
                 model=self.config.api_name,
                 contents=self._format_contents(contents),
                 config=config,
-            ):
+            )
+            for chunk in stream:
                 # Update usage metadata
                 if chunk.usage_metadata:
-                    usage = {
-                        "prompt_tokens": chunk.usage_metadata.prompt_token_count or 0,
-                        "completion_tokens": chunk.usage_metadata.candidates_token_count or 0,
-                        "total_tokens": (chunk.usage_metadata.prompt_token_count or 0) +
-                                       (chunk.usage_metadata.candidates_token_count or 0),
-                    }
+                    usage = self._usage(chunk.usage_metadata)
                 
                 # Extract text from chunk
                 if chunk.candidates:
-                    for cand in chunk.candidates:
+                    for cand in chunk.candidates[:1]:
                         if cand.content and cand.content.parts:
                             for part in cand.content.parts:
                                 if hasattr(part, 'text') and part.text:
+                                    if getattr(part, "thought", False):
+                                        thought_text += part.text
+                                        if on_thought:
+                                            on_thought(part.text)
+                                        continue
                                     full_content += part.text
                                     if on_token:
                                         on_token(part.text)
@@ -166,11 +188,16 @@ class GeminiProvider(ChatProvider):
                 finish_reason=finish_reason,
                 usage=usage,
                 raw_response=None,
+                thought_text=thought_text,
             )
             
         except Exception as e:
             print(f"[GeminiProvider] Stream error: {e}")
             raise
+        finally:
+            close = getattr(stream, "close", None)
+            if close:
+                close()
     
     def _build_config(
         self,
@@ -222,6 +249,14 @@ class GeminiProvider(ChatProvider):
                     config["thinking_config"] = resolved.gemini_thinking_config
         except Exception as e:
             print(f"[GeminiProvider] Warning: thinking resolver failed: {e}")
+
+        if (request_options or {}).get("include_thoughts"):
+            thinking = config.get("thinking_config")
+            if hasattr(thinking, "model_dump"):
+                thinking = thinking.model_dump(exclude_none=True)
+            config["thinking_config"] = {**(thinking or {}), "include_thoughts": True}
+        if timeout := (request_options or {}).get("timeout_ms"):
+            config["http_options"] = {"timeout": timeout}
         
         return config if config else None
     
@@ -237,19 +272,27 @@ class GeminiProvider(ChatProvider):
             role = c.get('role', 'user')
             parts = c.get('parts', [])
             
-            # Extract text parts
-            text_parts = []
+            # Keep audio and text in the same user message, in input order.
+            media_parts = []
             for part in parts:
                 if isinstance(part, dict) and 'text' in part:
-                    text_parts.append(part['text'])
+                    if part['text']:
+                        media_parts.append({"text": part['text']})
                 elif isinstance(part, str):
-                    text_parts.append(part)
+                    if part:
+                        media_parts.append({"text": part})
+                elif isinstance(part, MediaAttachment):
+                    if part.mime_type not in self.AUDIO_MIME_TYPES:
+                        raise ValueError(f"Unsupported Gemini audio MIME: {part.mime_type}")
+                    from google.genai.types import Part
+                    media_parts.append(Part.from_bytes(
+                        data=Path(part.path).read_bytes(), mime_type=part.mime_type
+                    ))
             
-            if text_parts:
-                # For simple text content, just use the text directly
+            if media_parts:
                 formatted.append({
                     "role": role,
-                    "parts": [{"text": '\n'.join(text_parts)}]
+                    "parts": media_parts,
                 })
         
         return formatted

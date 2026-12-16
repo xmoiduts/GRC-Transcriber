@@ -37,6 +37,7 @@ from src.configuration_manager.configuration_manager import ConfigManager
 from src.util.filename_sanitizer import FilenameSanitizer
 from src.sentence_aligner.audio_extractor import extract_amplitude_bins
 from src.sentence_aligner.alignment_loader import load_aligned_rows
+from src.util.axis_line import original_axis_path
 from src.sentence_aligner.word_timestamps_loader import (
     WordTimeline,
     load_word_timeline,
@@ -385,9 +386,7 @@ class SentenceAlignerTab(TabInterface):
 
     @staticmethod
     def _axis_files_exist(directory: Path) -> bool:
-        return (
-            directory / "句轴原文.txt"
-        ).exists() and (
+        return original_axis_path(directory).exists() and (
             directory / "句轴译文.txt"
         ).exists()
 
@@ -428,7 +427,7 @@ class SentenceAlignerTab(TabInterface):
             return
 
         result_dir = Path(self.pending_directory)
-        orig_path = result_dir / "句轴原文.txt"
+        orig_path = original_axis_path(result_dir)
         trans_path = result_dir / "句轴译文.txt"
 
         if orig_path.exists() and trans_path.exists():
@@ -480,7 +479,7 @@ class SentenceAlignerTab(TabInterface):
                 orig_time_item.setToolTip(orig_time_tooltip)
             self.subtitle_table.setItem(row, 0, orig_time_item)
 
-            orig_text = e.orig_record.text if e.orig_record is not None else ""
+            orig_text = e.orig_record.display_text if e.orig_record is not None else ""
             orig_item = QTableWidgetItem(orig_text)
             self.subtitle_table.setItem(row, 1, orig_item)
 
@@ -491,7 +490,7 @@ class SentenceAlignerTab(TabInterface):
                 trans_time_item.setToolTip(trans_time_tooltip)
             self.subtitle_table.setItem(row, 2, trans_time_item)
 
-            trans_text = e.trans_record.text if e.trans_record is not None else ""
+            trans_text = e.trans_record.display_text if e.trans_record is not None else ""
             trans_item = QTableWidgetItem(trans_text)
             self.subtitle_table.setItem(row, 3, trans_item)
 

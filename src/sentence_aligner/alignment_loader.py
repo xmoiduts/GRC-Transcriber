@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-import re
+if __package__ == "sentence_aligner":
+    from util.axis_line import parse_axis_line
+else:
+    from ..util.axis_line import parse_axis_line
 
 
 MATCH_TOLERANCE_SEC = 0.1
-_FLOAT_PATTERN = re.compile(r"\d+(?:\.\d+)?")
 
 
 @dataclass(frozen=True)
@@ -23,6 +25,12 @@ class AxisRecord:
     parse_status: str
     sort_anchor_sec: float
     sort_bucket: int
+    tags: tuple[str, ...] = ()
+    speaker: str | None = None
+
+    @property
+    def display_text(self) -> str:
+        return f"[{self.speaker}] {self.text}" if self.speaker else self.text
 
     @property
     def has_valid_start(self) -> bool:
@@ -58,14 +66,16 @@ def load_aligned_rows(orig_path: Path, trans_path: Path) -> list[AlignedRow]:
 def parse_axis_file(path: Path, side: str) -> list[AxisRecord]:
     records: list[AxisRecord] = []
     previous_valid_start: float | None = None
+    speaker = None
 
-    for raw_index, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines()):
+    for raw_index, raw_line in enumerate(path.read_text(encoding="utf-8-sig").splitlines()):
         if not raw_line.strip():
             continue
 
-        raw_start_token, raw_end_token, text = _split_axis_line(raw_line)
-        start_sec = _parse_time_token(raw_start_token)
-        end_sec = _parse_time_token(raw_end_token)
+        line = parse_axis_line(raw_line, tolerant=True)
+        raw_start_token, raw_end_token = line.start_token, line.end_token
+        start_sec, end_sec = line.start, line.end
+        speaker = line.speaker or speaker
         parse_status = _classify_parse_status(raw_start_token, raw_end_token, start_sec, end_sec)
 
         if start_sec is not None:
@@ -81,7 +91,7 @@ def parse_axis_file(path: Path, side: str) -> list[AxisRecord]:
                 side=side,
                 line_index=raw_index,
                 raw_line=raw_line,
-                text=text,
+                text=line.text,
                 raw_time_text=" ".join(
                     token for token in (raw_start_token, raw_end_token) if token
                 ).strip(),
@@ -92,6 +102,8 @@ def parse_axis_file(path: Path, side: str) -> list[AxisRecord]:
                 parse_status=parse_status,
                 sort_anchor_sec=sort_anchor_sec,
                 sort_bucket=sort_bucket,
+                tags=line.tags,
+                speaker=speaker,
             )
         )
 
@@ -142,58 +154,6 @@ def build_aligned_rows(
 
 def stable_sort_records(records: list[AxisRecord]) -> list[AxisRecord]:
     return sorted(records, key=_record_sort_key)
-
-
-def _split_axis_line(line: str) -> tuple[str, str, str]:
-    remaining = line.lstrip()
-    tokens: list[str] = []
-
-    for _ in range(2):
-        token, remaining = _consume_leading_token(remaining)
-        if not token:
-            break
-        tokens.append(token)
-        remaining = remaining.lstrip()
-
-    text = remaining.strip()
-    if not text and tokens:
-        text = line.strip()
-
-    raw_start = tokens[0] if len(tokens) > 0 else ""
-    raw_end = tokens[1] if len(tokens) > 1 else ""
-    return raw_start, raw_end, text
-
-
-def _consume_leading_token(text: str) -> tuple[str, str]:
-    if not text.startswith("{"):
-        return "", text
-
-    closing_brace = text.find("}")
-    if closing_brace != -1:
-        token = text[: closing_brace + 1]
-        remaining = text[closing_brace + 1 :]
-        return token, remaining
-
-    parts = text.split(maxsplit=1)
-    token = parts[0]
-    remaining = parts[1] if len(parts) > 1 else ""
-    return token, remaining
-
-
-def _parse_time_token(raw_token: str) -> float | None:
-    if not raw_token:
-        return None
-
-    token = raw_token.strip()
-    if token.startswith("{"):
-        token = token[1:]
-    if token.endswith("}"):
-        token = token[:-1]
-    token = token.strip()
-
-    if not _FLOAT_PATTERN.fullmatch(token):
-        return None
-    return float(token)
 
 
 def _classify_parse_status(

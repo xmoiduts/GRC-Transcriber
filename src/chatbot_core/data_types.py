@@ -19,6 +19,19 @@ class MessageRole(Enum):
     ASSISTANT = "assistant"
 
 
+@dataclass(frozen=True)
+class MediaAttachment:
+    path: str
+    mime_type: str
+    label: Optional[str] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        data = {'path': str(self.path), 'mime_type': self.mime_type}
+        if self.label is not None:
+            data['label'] = self.label
+        return data
+
+
 @dataclass
 class ChatMessage:
     """
@@ -43,6 +56,7 @@ class ChatMessage:
     model: Optional[str] = None
     provider: Optional[str] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    attachments: List[MediaAttachment] = field(default_factory=list)
     
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization."""
@@ -54,6 +68,7 @@ class ChatMessage:
             'model': self.model,
             'provider': self.provider,
             'metadata': self.metadata,
+            **({'attachments': [item.to_dict() for item in self.attachments]} if self.attachments else {}),
         }
     
     @classmethod
@@ -67,6 +82,7 @@ class ChatMessage:
             model=data.get('model'),
             provider=data.get('provider'),
             metadata=data.get('metadata', {}),
+            attachments=[MediaAttachment(**item) for item in data.get('attachments', [])],
         )
     
     # Convenience constructors
@@ -76,9 +92,9 @@ class ChatMessage:
         return cls(role=MessageRole.SYSTEM, content=content)
     
     @classmethod
-    def user(cls, content: str) -> 'ChatMessage':
+    def user(cls, content: str, *, attachments: Optional[List[MediaAttachment]] = None) -> 'ChatMessage':
         """Create a user message."""
-        return cls(role=MessageRole.USER, content=content)
+        return cls(role=MessageRole.USER, content=content, attachments=list(attachments or []))
     
     @classmethod
     def assistant(cls, content: str, model: Optional[str] = None, 
@@ -111,9 +127,9 @@ class ChatThread:
         self.add_message(msg)
         return msg
     
-    def add_user(self, content: str) -> ChatMessage:
+    def add_user(self, content: str, *, attachments: Optional[List[MediaAttachment]] = None) -> ChatMessage:
         """Add a user message and return it."""
-        msg = ChatMessage.user(content)
+        msg = ChatMessage.user(content, attachments=attachments)
         self.add_message(msg)
         return msg
     
@@ -218,9 +234,14 @@ class ChatThread:
                 system_instruction = m.content
             else:
                 gemini_role = "model" if m.role == MessageRole.ASSISTANT else "user"
+                parts = [{"text": m.content}]
+                for attachment in m.attachments:
+                    if attachment.label is not None:
+                        parts.append({"text": attachment.label})
+                    parts.append(attachment)
                 contents.append({
                     "role": gemini_role,
-                    "parts": [{"text": m.content}]
+                    "parts": parts,
                 })
         
         return system_instruction, contents

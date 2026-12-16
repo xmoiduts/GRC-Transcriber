@@ -38,11 +38,14 @@ class ModelSelectorWidget(QWidget):
         self,
         applicable_task: str,
         max_popup_height: int = 400,
-        parent: Optional[QWidget] = None
+        parent: Optional[QWidget] = None,
+        *,
+        model_filter=None,
     ):
         super().__init__(parent)
         
         self._applicable_task = applicable_task
+        self._model_filter = model_filter
         self._max_popup_height = max_popup_height
         
         self._current_model: Optional[str] = None
@@ -112,7 +115,8 @@ class ModelSelectorWidget(QWidget):
             self._popup = ModelSelectorPopup(
                 applicable_task=self._applicable_task,
                 max_height=self._max_popup_height,
-                parent=None  # Top-level window for proper popup behavior
+                parent=None,  # Top-level window for proper popup behavior
+                model_filter=self._model_filter,
             )
             self._popup.selection_changed.connect(self._on_selection_changed)
             self._popup.close_requested.connect(self._close_popup)
@@ -217,7 +221,8 @@ class ModelSelectorWidget(QWidget):
             self._popup = ModelSelectorPopup(
                 applicable_task=self._applicable_task,
                 max_height=self._max_popup_height,
-                parent=None
+                parent=None,
+                model_filter=self._model_filter,
             )
             self._popup.selection_changed.connect(self._on_selection_changed)
             self._popup.close_requested.connect(self._close_popup)

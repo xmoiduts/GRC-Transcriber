@@ -32,6 +32,7 @@ class ChatResponse:
     finish_reason: Optional[str] = None
     usage: Dict[str, int] = field(default_factory=dict)
     raw_response: Any = None
+    thought_text: str = ""
 
 
 class ChatProvider(ABC):

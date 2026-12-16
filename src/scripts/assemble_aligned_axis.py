@@ -25,8 +25,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.util.axis_line import AxisLine, alignment_lines, dedup_consecutive_speaker_tags, format_axis_line
+from src.util.alignment_slice_set import gemini_spoken_stems, select_slice_prefix
+
 SRT_NAME_RE = re.compile(
-    r"^(?P<stem>.+)-ss(?P<ss>\d+)-t(?P<t>\d+)\.srt$",
+    r"^(?P<stem>.+)-ss(?P<ss>\d+(?:\.\d+)?)-t(?P<t>\d+(?:\.\d+)?)\.srt$",
     re.IGNORECASE,
 )
 TIME_RE = re.compile(
@@ -39,8 +44,8 @@ TIME_RE = re.compile(
 @dataclass(frozen=True)
 class SrtChunk:
     path: Path
-    ss: int
-    t: int
+    ss: float
+    t: float
     stem: str
 
 
@@ -49,14 +54,18 @@ class AxisCue:
     start: float
     end: float
     text: str
-    source_ss: int
+    source_ss: float
     source_name: str
+    tags: tuple[str, ...] = ()
+    speaker: str | None = None
 
 
-def discover_srt_chunks(indir: Path) -> List[SrtChunk]:
+def discover_srt_chunks(indir: Path, prefix: str = "") -> List[SrtChunk]:
     chunks: List[SrtChunk] = []
     for path in sorted(indir.iterdir()):
-        if not path.is_file() or path.suffix.lower() != ".srt":
+        if not path.is_file() or path.suffix.lower() != ".srt" or (
+            prefix and not path.name.startswith(prefix + "-")
+        ):
             continue
         m = SRT_NAME_RE.match(path.name)
         if not m:
@@ -64,8 +73,8 @@ def discover_srt_chunks(indir: Path) -> List[SrtChunk]:
         chunks.append(
             SrtChunk(
                 path=path,
-                ss=int(m.group("ss")),
-                t=int(m.group("t")),
+                ss=float(m.group("ss")),
+                t=float(m.group("t")),
                 stem=m.group("stem"),
             )
         )
@@ -73,22 +82,27 @@ def discover_srt_chunks(indir: Path) -> List[SrtChunk]:
     return chunks
 
 
-def warn_missing_srt_siblings(indir: Path, chunks: Sequence[SrtChunk]) -> None:
+def warn_missing_srt_siblings(indir: Path, chunks: Sequence[SrtChunk], prefix: str = "") -> list[str]:
     """Warn when a slice has .mp3/.txt but no matching .srt."""
     have_srt = {c.path.stem for c in chunks}
     stems_with_media: set[str] = set()
     for path in indir.iterdir():
-        if not path.is_file():
+        if not path.is_file() or (prefix and not path.name.startswith(prefix + "-")):
             continue
         if path.suffix.lower() not in {".mp3", ".txt", ".m4a", ".wav", ".opus"}:
             continue
         # only names that look like slices
-        m = re.match(r"^(.+)-ss(\d+)-t(\d+)$", path.stem)
-        if m:
+        m = SRT_NAME_RE.fullmatch(path.stem + ".srt")
+        # A Gemini silence result is an intentionally empty transcript
+        # without an MP3 pair, not a missing alignment.
+        silent = (path.name.startswith("gem-") and path.suffix == ".txt"
+                  and path.stat().st_size == 0 and not path.with_suffix(".mp3").exists())
+        if m and not silent:
             stems_with_media.add(path.stem)
     missing = sorted(stems_with_media - have_srt)
     for stem in missing:
         print(f"# warn: no srt for {stem} (skipped)", file=sys.stderr)
+    return missing
 
 
 def _ts_to_seconds(h: str, m: str, s: str, ms: str) -> float:
@@ -99,7 +113,7 @@ def _ts_to_seconds(h: str, m: str, s: str, ms: str) -> float:
 def parse_srt_cues(text: str) -> List[Tuple[float, float, str]]:
     """Return list of (start_sec, end_sec, text) from SRT body."""
     # Normalize newlines; split on blank lines between cues.
-    blocks = re.split(r"\n\s*\n", text.replace("\r\n", "\n").replace("\r", "\n").strip())
+    blocks = re.split(r"\n\s*\n", text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n").strip())
     cues: List[Tuple[float, float, str]] = []
     for block in blocks:
         lines = [ln.strip() for ln in block.split("\n") if ln.strip() != ""]
@@ -140,11 +154,24 @@ def format_axis_time(seconds: float) -> str:
     return text
 
 
+def cue_texts_match(cues: Sequence[Tuple[float, float, str]], lines: Sequence[str]) -> bool:
+    """Equal counts alone don't rule out a dropped cue plus a split/duplicated cue."""
+    return len(cues) == len(lines) and all(
+        cue[2].split() == line.split() for cue, line in zip(cues, lines)
+    )
+
+
 def chunk_to_axis_cues(chunk: SrtChunk) -> List[AxisCue]:
     raw = chunk.path.read_text(encoding="utf-8")
     local = parse_srt_cues(raw)
+    transcript = chunk.path.with_suffix(".txt")
+    source = alignment_lines(transcript.read_text(encoding="utf-8")) if transcript.is_file() else []
+    tagged = any(line.tags or line.active_speaker for line in source)
+    match = tagged and cue_texts_match(local, [line.text for line in source])
+    if tagged and not match:
+        print(f"# warn: transcript/cue mismatch for {chunk.path.name}; not restoring tags", file=sys.stderr)
     out: List[AxisCue] = []
-    for start, end, text in local:
+    for index, (start, end, text) in enumerate(local):
         out.append(
             AxisCue(
                 start=start + chunk.ss,
@@ -152,6 +179,8 @@ def chunk_to_axis_cues(chunk: SrtChunk) -> List[AxisCue]:
                 text=text,
                 source_ss=chunk.ss,
                 source_name=chunk.path.name,
+                tags=source[index].tags if match else (),
+                speaker=source[index].active_speaker if match else None,
             )
         )
     return out
@@ -167,10 +196,12 @@ def assemble(chunks: Sequence[SrtChunk]) -> List[AxisCue]:
 
 
 def write_axis(path: Path, cues: Iterable[AxisCue]) -> int:
-    lines = [
-        f"{{{format_axis_time(c.start)}}} {{{format_axis_time(c.end)}}} {c.text}"
+    rows = (
+        AxisLine(c.text, f"{{{format_axis_time(c.start)}}}", f"{{{format_axis_time(c.end)}}}",
+                 c.tags, c.speaker)
         for c in cues
-    ]
+    )
+    lines = [format_axis_line(row) for row in dedup_consecutive_speaker_tags(rows)]
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
     return len(lines)
 
@@ -201,6 +232,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         action="store_true",
         help="list chunks and cue counts only; do not write",
     )
+    parser.add_argument("--prefix", default="", help="Only assemble this slice set; require all of its SRTs")
     args = parser.parse_args(argv)
 
     indir = args.indir.resolve()
@@ -208,18 +240,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"Error: not a directory: {indir}", file=sys.stderr)
         return 1
 
-    chunks = discover_srt_chunks(indir)
-    warn_missing_srt_siblings(indir, chunks)
+    try:
+        prefix = select_slice_prefix(indir, args.prefix)
+        expected = gemini_spoken_stems(indir, prefix)
+    except (ValueError, KeyError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    chunks = discover_srt_chunks(indir, prefix)
+    if expected is not None:
+        chunks = [chunk for chunk in chunks if chunk.path.stem in expected]
+        missing = sorted(expected - {chunk.path.stem for chunk in chunks})
+        if missing:
+            print(f"Error: missing aligned SRTs: {', '.join(missing)}", file=sys.stderr)
+    else:
+        missing = warn_missing_srt_siblings(indir, chunks, prefix)
+    if prefix and missing:
+        return 1
 
-    if not chunks:
+    if not chunks and expected != set():
         print(f"Error: no *-ss*-t*.srt under {indir}", file=sys.stderr)
         return 1
 
     total_cues = 0
     for ch in chunks:
         n = len(parse_srt_cues(ch.path.read_text(encoding="utf-8")))
+        if not n and expected is not None:
+            print(f"Error: no valid SRT cues in {ch.path.name}", file=sys.stderr)
+            return 1
         total_cues += n
-        print(f"  ss={ch.ss:>5} t={ch.t:<4} cues={n:<4} {ch.path.name}", flush=True)
+        print(f"  ss={ch.ss:g} t={ch.t:g} cues={n:<4} {ch.path.name}", flush=True)
 
     out = (args.output or default_out_path(indir)).resolve()
     print(f"# files={len(chunks)} cues={total_cues} out={out}", flush=True)

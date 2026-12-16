@@ -35,6 +35,19 @@ python src/cdgz_aligner_integration/huhu_align.py --indir <aligning> --language 
 python src/scripts/assemble_aligned_axis.py --indir <aligning>
 ```
 
+For Gemini transcription, use the existing MP3/TXT pairs in `aligning/`.
+Skip `alignment_slicer.py`; they have no input sentence timestamps. Use the
+slice-set prefix reported by the application on both commands:
+
+```text
+python src/cdgz_aligner_integration/huhu_align.py --indir <aligning> --prefix <prefix> --language ja
+python src/scripts/assemble_aligned_axis.py --indir <aligning> --prefix <prefix>
+```
+
+Only align the intended completed slice set. `{c-…}` and other leading tags
+are removed before submission and restored after cue/text correspondence is
+verified. See [sentence-axis format](../../../doc/sentence-axis-format.md).
+
 ## Slicing
 
 Start with the slicer's ~10min defaults. Re-slice only chunks that fail with a length-class error (HTTP 524 on submit, or `PROVIDER_ERROR` dying near ~82%). Step-down flags and the re-slice procedure are under "Slicing policy" in `notes-from-runs.md`.

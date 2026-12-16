@@ -9,6 +9,7 @@ Character counting rules (subtitle-oriented):
 
 import re
 import unicodedata
+from .axis_line import parse_axis_line
 
 _CJK_KEYWORDS = frozenset(("CJK", "HIRAGANA", "KATAKANA", "HANGUL", "IDEOGRAPH"))
 
@@ -52,6 +53,4 @@ def extract_body_text(line: str) -> str:
     If no leading floats are detected the whole line is returned.
     """
     m = _LEADING_FLOATS_RE.match(line)
-    if m:
-        return m.group(1)
-    return line
+    return parse_axis_line(m.group(1) if m else line).text

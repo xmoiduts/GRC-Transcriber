@@ -1,6 +1,12 @@
-import re
 import os
+import re
 from typing import Optional
+
+if __package__ in (None, ""):
+    from pathlib import Path
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.util.axis_line import UNKNOWN_SPEAKER, original_axis_path, parse_axis_line
 
 
 def sec_to_srt(seconds):
@@ -26,15 +32,22 @@ def parse_line(line):
     """Parse a line to extract start time, end time (optional), and text.
     Returns dict {'start': float, 'end': float|None, 'text': str} or None.
     """
-    match = re.match(r'\{([\d\.]+)\} \{([\d\.]+)\}\s*(.*)', line)
-    if match:
-        return {'start': float(match.group(1)), 'end': float(match.group(2)), 'text': match.group(3).strip()}
+    row = parse_axis_line(line.lstrip("\ufeff"))
+    if row.start is None:
+        return None
+    return {'start': row.start, 'end': row.end, 'text': row.text,
+            'tags': row.tags, 'speaker': row.speaker}
 
-    match = re.match(r'\{([\d\.]+)\}\s*(.*)', line)
-    if match:
-        return {'start': float(match.group(1)), 'end': None, 'text': match.group(2).strip()}
 
-    return None
+def _read_entries(lines, *, require_end=False):
+    speaker = None
+    for line in lines:
+        row = parse_line(line)
+        if row is None or (require_end and row['end'] is None):
+            continue
+        speaker = row['speaker'] or speaker
+        row['active_speaker'] = speaker
+        yield row
 
 
 def check_monotonicity(entries: list) -> list:
@@ -56,12 +69,15 @@ def check_monotonicity(entries: list) -> list:
 
 
 def generate_subtitles(orig_path, trans_path, output_path) -> Optional[dict]:
-    """Generate bilingual SRT subtitles from original and translation files.
+    """Generate one bilingual SRT per speaker from original and translation files.
 
+    Speaker tags are inherited by following lines and kept verbatim, so
+    spelling variants get separate files (see `speaker_output_path`).
     Returns a result dict on success::
 
         {
             'num_entries': int,
+            'outputs': dict[speaker | None, path],
             'monotonicity_warnings': list[dict],
             'orphan_merges': list[dict],
             'unmatched_originals': int,
@@ -78,17 +94,8 @@ def generate_subtitles(orig_path, trans_path, output_path) -> Optional[dict]:
         lines_trans = f_trans.readlines()
         lines_orig = f_orig.readlines()
 
-    trans_entries = []
-    for line in lines_trans:
-        p = parse_line(line)
-        if p:
-            trans_entries.append(p)
-
-    orig_entries = []
-    for line in lines_orig:
-        p = parse_line(line)
-        if p and p['end'] is not None:
-            orig_entries.append(p)
+    trans_entries = list(_read_entries(lines_trans))
+    orig_entries = list(_read_entries(lines_orig, require_end=True))
 
     monotonicity_warnings = check_monotonicity(trans_entries)
 
@@ -139,10 +146,12 @@ def generate_subtitles(orig_path, trans_path, output_path) -> Optional[dict]:
             trans_idx += 1
 
         text_trans = ""
+        speaker = orig['active_speaker']
         if trans_idx < n_trans:
             t_entry = trans_entries[trans_idx]
             if abs(t_entry['start'] - start) <= tolerance:
                 text_trans = t_entry['text']
+                speaker = speaker or t_entry['active_speaker']
                 trans_idx += 1
             else:
                 unmatched_originals += 1
@@ -162,6 +171,7 @@ def generate_subtitles(orig_path, trans_path, output_path) -> Optional[dict]:
             'end': end,
             'text_orig': text_orig,
             'text_trans': text_trans,
+            'speaker': speaker,
         })
 
     # Remaining translation entries after the last original: merge upward
@@ -178,32 +188,49 @@ def generate_subtitles(orig_path, trans_path, output_path) -> Optional[dict]:
             })
         trans_idx += 1
 
-    # --- Build SRT blocks ------------------------------------------------
-    subtitles = []
-    for counter, rec in enumerate(subtitle_records, 1):
-        block = f"{counter}\n{sec_to_srt(rec['start'])} --> {sec_to_srt(rec['end'])}\n"
-        block += f"{rec['text_trans']}\n"
-        block += f"{rec['text_orig']}\n\n"
-        subtitles.append(block)
+    # --- Build one SRT per speaker ----------------------------------------
+    by_speaker: dict[str | None, list[dict]] = {}
+    for rec in subtitle_records:
+        by_speaker.setdefault(rec['speaker'], []).append(rec)
+    if len(by_speaker) > 1 and None in by_speaker:
+        by_speaker.setdefault(UNKNOWN_SPEAKER, []).extend(by_speaker.pop(None))
+        by_speaker[UNKNOWN_SPEAKER].sort(key=lambda rec: rec['start'])
 
-    with open(output_path, 'w', encoding='utf-8') as f_out:
-        f_out.writelines(subtitles)
-
-    num_entries = len(subtitle_records)
-    print(f"Generated subtitles at: {output_path} with {num_entries} entries.")
+    outputs: dict[str | None, str] = {}
+    for speaker, records in by_speaker.items():
+        path = speaker_output_path(output_path, speaker)
+        with open(path, 'w', encoding='utf-8') as f_out:
+            f_out.writelines(
+                f"{counter}\n{sec_to_srt(rec['start'])} --> {sec_to_srt(rec['end'])}\n"
+                f"{rec['text_trans']}\n{rec['text_orig']}\n\n"
+                for counter, rec in enumerate(records, 1)
+            )
+        outputs[speaker] = path
+        print(f"Generated subtitles at: {path} with {len(records)} entries.")
 
     return {
-        'num_entries': num_entries,
+        'num_entries': len(subtitle_records),
+        'outputs': outputs,
         'monotonicity_warnings': monotonicity_warnings,
         'orphan_merges': orphan_merges,
         'unmatched_originals': unmatched_originals,
     }
 
+
+def speaker_output_path(output_path, speaker: str | None) -> str:
+    """`a.srt` -> `a.<speaker>.srt`; untagged legacy axes keep `a.srt`."""
+    if speaker is None:
+        return str(output_path)
+    root, ext = os.path.splitext(str(output_path))
+    safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", speaker).rstrip(". ")
+    return f"{root}.{safe or '_'}{ext}"
+
+
 if __name__ == "__main__":
-    # Input files
-    file_orig = "句轴原文.txt"
-    file_trans = "句轴译文.txt"
-    # Output file
-    file_out = "whisper-transcribed-subtitles.srt"
-    
-    generate_subtitles(file_orig, file_trans, file_out)
+    import sys
+    directory = sys.argv[1] if len(sys.argv) > 1 else "."
+    generate_subtitles(
+        original_axis_path(directory),
+        os.path.join(directory, "句轴译文.txt"),
+        os.path.join(directory, "subtitles-bilang.srt"),
+    )

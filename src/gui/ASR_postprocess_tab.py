@@ -19,6 +19,7 @@ from src.asr_postprocess.core import (
     convert_merged_json_to_delta_csv,
 )
 from src.scripts.generate_subtitles import generate_subtitles
+from src.util.axis_line import original_axis_path
 
 
 class ASRPostprocessTab(TabInterface):
@@ -308,7 +309,7 @@ class ASRPostprocessTab(TabInterface):
             show_flying_message(self, "Please load a directory first.")
             return
 
-        orig_path = os.path.join(self.target_directory, "句轴原文.txt")
+        orig_path = original_axis_path(self.target_directory)
         trans_path = os.path.join(self.target_directory, "句轴译文.txt")
         output_path = os.path.join(self.target_directory, "subtitles-bilang.srt")
 
@@ -322,7 +323,8 @@ class ASRPostprocessTab(TabInterface):
                 show_flying_message(self, "Error: input files missing.")
                 return
 
-            parts = [f"Generated {result['num_entries']} subtitle entries."]
+            files = ", ".join(os.path.basename(path) for path in result['outputs'].values())
+            parts = [f"Generated {result['num_entries']} subtitle entries in {files}."]
 
             if result['monotonicity_warnings']:
                 n = len(result['monotonicity_warnings'])

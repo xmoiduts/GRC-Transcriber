@@ -13,7 +13,13 @@ from typing import Any, Optional
 import requests
 import yaml
 
-SLICE_RE = re.compile(r"^(?P<stem>.+)-ss(?P<ss>\d+)-t(?P<t>\d+)$")
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.util.axis_line import alignment_lines
+from src.util.alignment_slice_set import gemini_spoken_stems, select_slice_prefix
+from src.scripts.assemble_aligned_axis import cue_texts_match, parse_srt_cues
+
+SLICE_RE = re.compile(r"^(?P<stem>.+)-ss(?P<ss>\d+(?:\.\d+)?)-t(?P<t>\d+(?:\.\d+)?)$")
 
 
 def find_config_yaml(start: Optional[Path] = None) -> Path:
@@ -35,32 +41,24 @@ def load_cdgz(config_path: Path) -> tuple[str, str]:
     return endpoint, token
 
 
-def discover_slices(indir: Path) -> list[tuple[Path, Path]]:
+def discover_slices(indir: Path, prefix: str = "") -> list[tuple[Path, Path]]:
     pairs: list[tuple[Path, Path]] = []
     for mp3 in sorted(indir.glob("*.mp3")):
         m = SLICE_RE.match(mp3.stem)
-        if not m:
+        if not m or (prefix and not mp3.name.startswith(prefix + "-")):
             continue
         txt = mp3.with_suffix(".txt")
         if not txt.is_file():
             print(f"# warn: no txt for {mp3.name}", file=sys.stderr)
             continue
         pairs.append((mp3, txt))
-    pairs.sort(key=lambda p: int(SLICE_RE.match(p[0].stem).group("ss")))  # type: ignore[union-attr]
+    pairs.sort(key=lambda p: float(SLICE_RE.fullmatch(p[0].stem)["ss"]))
     return pairs
 
 
 def lyrics_payload(txt_path: Path) -> str:
-    """Plain lines for the form field. Strip leftover {start} {end} stamps if present."""
-    stamp = re.compile(r"^\{[\d.]+}\s*\{[\d.]+}\s*")
-    lines: list[str] = []
-    for raw in txt_path.read_text(encoding="utf-8").splitlines():
-        line = stamp.sub("", raw).strip()
-        if not line:
-            continue
-        if line in {".", "..", "...", "…"}:
-            continue
-        lines.append(line)
+    """Only spoken lines are sent; timestamps and metadata stay local."""
+    lines = [line.text for line in alignment_lines(txt_path.read_text(encoding="utf-8"))]
     return "\n".join(lines) + ("\n" if lines else "")
 
 
@@ -129,8 +127,12 @@ def align_one(
     srt_out = mp3.with_suffix(".srt")
     lrc_out = mp3.with_suffix(".lrc")
     if srt_out.is_file() and srt_out.stat().st_size > 0:
-        print(f"# skip existing {srt_out.name}", flush=True)
-        return True
+        if not mp3.name.startswith("gem-") or cue_texts_match(
+            parse_srt_cues(srt_out.read_text(encoding="utf-8")), lyrics.splitlines()
+        ):
+            print(f"# skip existing {srt_out.name}", flush=True)
+            return True
+        print(f"# realign changed transcript: {txt.name}", flush=True)
 
     last_error = ""
     for attempt in range(1, retries + 2):
@@ -166,7 +168,8 @@ def align_one(
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Align sliced mp3+txt pairs via Huhu/cdgz.")
     parser.add_argument("--indir", type=Path, required=True, help="directory of *-ssN-tM.mp3/.txt")
-    parser.add_argument("--language", default="ja", choices=("ja", "en", "mixed"))
+    parser.add_argument("--language", default="ja", choices=("ja", "en", "ja-en", "mixed"))
+    parser.add_argument("--prefix", default="", help="Only align this slice set")
     parser.add_argument("--interval", type=float, default=5.0, help="poll seconds")
     parser.add_argument("--rest", type=float, default=30.0, help="pause between chunks")
     parser.add_argument("--retries", type=int, default=1, help="retries after PROVIDER_ERROR")
@@ -177,12 +180,26 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Error: not a directory: {indir}", file=sys.stderr)
         return 1
 
-    endpoint, token = load_cdgz(find_config_yaml())
-    pairs = discover_slices(indir)
+    try:
+        prefix = select_slice_prefix(indir, args.prefix)
+        expected = gemini_spoken_stems(indir, prefix)
+    except (ValueError, KeyError, OSError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    pairs = discover_slices(indir, prefix)
+    if expected is not None:
+        pairs = [(mp3, txt) for mp3, txt in pairs if mp3.stem in expected]
+        if not expected:
+            print(f"# {prefix}: no spoken lines to align")
+            return 0
+        if {mp3.stem for mp3, _ in pairs} != expected:
+            print(f"Error: incomplete Gemini audio/text pairs for {prefix}", file=sys.stderr)
+            return 1
     if not pairs:
         print(f"Error: no *-ss*-t*.mp3+.txt under {indir}", file=sys.stderr)
         return 1
 
+    endpoint, token = load_cdgz(find_config_yaml())
     session = requests.Session()
     session.headers.update({"Authorization": f"Bearer {token}", "Accept": "application/json"})
 
@@ -192,7 +209,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         already = mp3.with_suffix(".srt")
         if i and not (already.is_file() and already.stat().st_size > 0):
             time.sleep(args.rest)
-        if align_one(session, endpoint, mp3, txt, args.language, args.interval, args.retries):
+        language = "ja-en" if args.language == "mixed" else args.language
+        if align_one(session, endpoint, mp3, txt, language, args.interval, args.retries):
             ok += 1
         else:
             failed.append(mp3.name)

@@ -18,7 +18,6 @@ from PyQt5.QtWidgets import (
     QVBoxLayout,
     QLabel,
     QPushButton,
-    QComboBox,
     QMenu,
     QAction,
     QLineEdit,
@@ -26,6 +25,8 @@ from PyQt5.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QProgressBar,
+    QMessageBox,
+    QToolButton,
 )
 from PyQt5.QtCore import QThread, pyqtSignal, Qt, QEvent
 from .tab_interface import TabInterface
@@ -33,6 +34,11 @@ from .segment_bar import SegmentBar
 from .slice_manager import SliceManager, SliceStatus
 from .grouped_log_view import GroupedLogView, MAIN_TAB_INDEX
 from src.transcriber_core.transcriber import WhisperTranscriber
+from src.chatbot_core.model_resolver import ModelResolver
+from src.chatbot_core.thinking_resolver import resolve_thinking
+from src.transcriber_core.llm_audio_transcriber import (
+    AudioSlice, LLMAudioTranscriber, TASK_KEY, TranscriptionStopped, invalid_slices, overlaps,
+)
 from src.transcriber_core.audio_size_checker import (
     check_slice,
     probe_info_from_file,
@@ -41,7 +47,8 @@ from src.transcriber_core.audio_size_checker import (
 )
 from .flying_message import show_flying_message
 from .util.add_zero_wide_char_to_str import add_zero_wide_char_to_str
-from .styles.style_manager import get_dropdown_stylesheet
+from .components.llm_transcription_card import LlmTranscriptionCard
+from .components.model_selector import ModelSelectorWidget
 from src.util.open_in_tools import (
     OpenInTool,
     OpenInUsageStore,
@@ -251,7 +258,6 @@ class TranscriptionNewTab(TabInterface):
         self._undetected_open_in_tools = []
         self._open_in_buttons = []
         self._tool_probe_thread = None
-        self.init_ui()
         self.file_path = None
         self.duration = None
         self.slices = None
@@ -261,6 +267,9 @@ class TranscriptionNewTab(TabInterface):
         self.last_result_dir = None
         self.transcription_in_progress = False
         self._check_thread = None
+        self._selected_backend = None
+        self._deferred_slice_update = None
+        self._gemini_scope = []
 
         soft, hard, min_br = load_limits_from_config(
             (self.config or {}).get("tasks", {}).get("transcription", {})
@@ -268,6 +277,7 @@ class TranscriptionNewTab(TabInterface):
         self.soft_limit = soft
         self.hard_limit = hard
         self.min_transcode_bitrate = min_br
+        self.init_ui()
         self._start_open_in_tool_probe()
 
     def _load_config(self):
@@ -280,47 +290,38 @@ class TranscriptionNewTab(TabInterface):
             print(f"Error loading config: {e}")
             return {}
 
-    def _update_model_selector(self):
-        self.model_selector.clear()
-        self.model_selector.setEnabled(False)
+    def _legacy_models(self):
+        return (self.config.get("tasks", {}).get("transcription", {}).get("models") or {})
 
-        try:
-            transcription_config = self.config.get("tasks", {}).get("transcription", {})
-            if not transcription_config or "models" not in transcription_config:
-                self.model_selector.addItem("---not configured---")
-                self.model_selector.setEnabled(False)
-                return
-            models = transcription_config.get("models", {})
-            for model_name in models:
-                self.model_selector.addItem(model_name)
-            self.model_selector.setEnabled(True)
-        except (AttributeError, TypeError):
-            self.model_selector.addItem("---not configured---")
-            return
+    def _audio_model_filter(self, model, config):
+        scheme = config.get("api-scheme")
+        if scheme == "google-gemini":
+            return ("audio-transcription" in (config.get("applicable-tasks") or [])
+                    and "audio-input" in (config.get("additional-capabilities") or []))
+        return scheme == "openai-whisper" or (not scheme and model in self._legacy_models())
 
-    def _on_model_changed(self, selected_model):
-        self.provider_selector.clear()
+    def _on_model_changed(self, model, provider):
+        old = self._selected_backend
+        self._selected_backend = (model, provider)
+        gemini = self._is_gemini()
+        self.prompt_toggle.setVisible(gemini)
+        self.llm_card.setVisible(gemini and self.prompt_toggle.isChecked())
+        if gemini:
+            config = ModelResolver().resolve(model, provider)
+            if config:
+                supported = resolve_thinking(config, None, task_key=TASK_KEY).ui_supported_levels
+                self.llm_card.set_supported_thinking_levels(supported or ["auto"])
+        if old is not None and old != self._selected_backend:
+            sm = self.segment_bar.slice_manager
+            for index in range(sm.get_slice_count()):
+                if sm.get_slice_status(index) != SliceStatus.SELECTED:
+                    sm.reset_slice_to_idle(index)
+        if old != self._selected_backend and self.file_path and self.slices:
+            self._start_audio_size_check()
 
-        if selected_model in ["---not configured---", ""]:
-            self.provider_selector.addItem("---invalid model---")
-            self.provider_selector.setEnabled(False)
-            return
-
-        model_providers = (
-            self.config.get("api", {})
-            .get("models", {})
-            .get(selected_model, {})
-            .get("providers", {})
-        )
-
-        if not model_providers:
-            self.provider_selector.addItem("---invalid model---")
-            self.provider_selector.setEnabled(False)
-            return
-
-        self.provider_selector.setEnabled(True)
-        for provider in model_providers:
-            self.provider_selector.addItem(provider)
+    def _is_gemini(self):
+        model, _ = self.model_selector.get_current_selection()
+        return self.config.get("api", {}).get("models", {}).get(model, {}).get("api-scheme") == "google-gemini"
 
     def init_ui(self):
         layout = QVBoxLayout()
@@ -345,6 +346,7 @@ class TranscriptionNewTab(TabInterface):
         self.segment_bar.slice_manager.slice_progress_changed.connect(
             self._on_slice_progress_for_logs
         )
+        self.segment_bar.slice_manager.slice_start_changed.connect(lambda _: self._show_gemini_validation())
 
         progress_section = QVBoxLayout()
         self.progress_bar = QProgressBar()
@@ -352,8 +354,18 @@ class TranscriptionNewTab(TabInterface):
         progress_section.addWidget(self.progress_bar)
 
         middle_section = QVBoxLayout()
+        self.prompt_toggle = QToolButton()
+        self.prompt_toggle.setText("Gemini transcription prompt")
+        self.prompt_toggle.setCheckable(True)
+        self.prompt_toggle.setChecked(True)
+        self.prompt_toggle.hide()
+        self.llm_card = LlmTranscriptionCard(self)
+        self.llm_card.hide()
+        self.prompt_toggle.toggled.connect(self.llm_card.setVisible)
+        middle_section.addWidget(self.prompt_toggle)
+        middle_section.addWidget(self.llm_card)
         self.log_view = GroupedLogView()
-        middle_section.addWidget(self.log_view)
+        middle_section.addWidget(self.log_view, 1)
 
         # External tool button bar (shown immediately upon entering the tab)
         self.tool_bar = QHBoxLayout()
@@ -373,15 +385,16 @@ class TranscriptionNewTab(TabInterface):
         self.tool_bar.addStretch()
 
         bottom_section = QHBoxLayout()
-        provider_label = QLabel("Provider:")
-        self.provider_selector = QComboBox()
-        self.provider_selector.setStyleSheet(get_dropdown_stylesheet())
-        self.provider_selector.setEnabled(False)
-        model_label = QLabel("Model:")
-        self.model_selector = QComboBox()
-        self.model_selector.setStyleSheet(get_dropdown_stylesheet())
-        self.model_selector.currentTextChanged.connect(self._on_model_changed)
-        self._update_model_selector()
+        self.model_selector = ModelSelectorWidget(
+            "audio-transcription", model_filter=self._audio_model_filter, parent=self
+        )
+        self.model_selector.selection_confirmed.connect(self._on_model_changed)
+        models = self.config.get("api", {}).get("models", {})
+        for model in self._legacy_models():
+            providers = models.get(model, {}).get("providers") or {}
+            if providers and self.model_selector.set_selection(model, next(iter(providers))):
+                self._on_model_changed(model, next(iter(providers)))
+                break
 
         self.settings_button = QPushButton("⚙")
         self.settings_button.setObjectName("settings_button")
@@ -402,11 +415,7 @@ class TranscriptionNewTab(TabInterface):
         self.stop_button.setFixedSize(32, 32)
 
         bottom_section.addStretch()
-        bottom_section.addWidget(model_label)
         bottom_section.addWidget(self.model_selector)
-        bottom_section.addStretch()
-        bottom_section.addWidget(provider_label)
-        bottom_section.addWidget(self.provider_selector)
         bottom_section.addStretch()
         bottom_section.addWidget(self.settings_button)
         bottom_section.addWidget(self.stop_button)
@@ -421,6 +430,8 @@ class TranscriptionNewTab(TabInterface):
 
     def _on_slice_status_for_logs(self, slice_index: int, status_value: str):
         self.log_view.set_slice_status(slice_index, status_value)
+        if not self.transcription_in_progress:
+            self._show_gemini_validation()
 
     def _on_slice_progress_for_logs(self, slice_index: int, pct: float):
         self.log_view.set_slice_progress(slice_index, pct)
@@ -437,13 +448,42 @@ class TranscriptionNewTab(TabInterface):
         if not hasattr(self.segment_bar, "slice_manager"):
             return
         slice_manager = self.segment_bar.slice_manager
-        selected_slices = slice_manager.get_selected_slices()
-        if selected_slices:
-            self.segment_bar.set_marked_slices(selected_slices)
-        else:
-            self.segment_bar.set_marked_slices(slice_manager.get_transcribable_slices())
+        self.segment_bar.set_marked_slices(self._selected_indices())
+
+    def _selected_indices(self):
+        manager = self.segment_bar.slice_manager
+        selected = manager.get_selected_slices()
+        if selected:
+            return selected
+        if self._is_gemini():
+            return list(range(manager.get_slice_count()))
+        return manager.get_transcribable_slices()
+
+    def _gemini_slices(self):
+        manager = self.segment_bar.slice_manager
+        return [
+            AudioSlice.from_display(i, item.start_time, item.duration, item.actual_start)
+            for i, item in enumerate(manager.slices)
+        ]
+
+    def _show_gemini_validation(self):
+        if not self._is_gemini() or not self.slices:
+            return []
+        slices = self._gemini_slices()
+        selected = set(self._selected_indices())
+        invalid = invalid_slices(item for item in slices if item.index in selected)
+        message = "Gemini: audio must be under 300s per slice; MP3, sequential API calls."
+        if invalid:
+            details = ", ".join(f"#{item.index + 1} ({item.duration:.3f}s)" for item in invalid)
+            message = f"Gemini: adjust these slices in Time Slicer / VAD-exp: {details}. Limit: < 300s."
+        self.check_status_label.setStyleSheet("color: #b00020; font-weight: bold;" if invalid else "color: #555555;")
+        self.check_status_label.setText(message)
+        return invalid
 
     def update_from_other_tab(self, data):
+        if self.transcription_in_progress:
+            self._deferred_slice_update = (self.update_from_other_tab, (data,))
+            return
         self.file_path = data.get("file_path")
         self.duration = data.get("duration")
         self.slices = data.get("slices")
@@ -468,6 +508,11 @@ class TranscriptionNewTab(TabInterface):
 
     def replace_slices(self, file_path, duration, slices, needs_transcoding=None, target_bitrate=None):
         """Replace the slice data; transcoding hints are kept unless given."""
+        if self.transcription_in_progress:
+            self._deferred_slice_update = (
+                self.replace_slices, (file_path, duration, slices, needs_transcoding, target_bitrate)
+            )
+            return
         self.file_path = file_path
         self.duration = duration
         self.slices = slices
@@ -500,6 +545,9 @@ class TranscriptionNewTab(TabInterface):
 
         sm = self.segment_bar.slice_manager
         sm.clear_decisions()
+        if self._is_gemini():
+            self._show_gemini_validation()
+            return
 
         self.check_status_label.setStyleSheet("color: #555555;")
         total = sm.get_slice_count()
@@ -525,18 +573,26 @@ class TranscriptionNewTab(TabInterface):
         self._check_thread.start()
 
     def _on_check_progress(self, done, total):
+        if self.sender() is not self._check_thread or self._is_gemini():
+            return
         self.check_status_label.setText(
             f"Checking audio size to decide transcoding… ({done}/{total})"
         )
 
     def _on_check_decision(self, slice_index, decision):
+        if self.sender() is not self._check_thread or self._is_gemini():
+            return
         self.segment_bar.slice_manager.set_audio_decision(slice_index, decision)
 
     def _on_check_warning(self, warn: bool):
+        if self.sender() is not self._check_thread or self._is_gemini():
+            return
         if warn:
             self.check_status_label.setStyleSheet("color: #FFA500; font-weight: bold;")
 
     def _on_check_finished(self, summary: str):
+        if self.sender() is not self._check_thread or self._is_gemini():
+            return
         # If warning style already set, keep it; else note-level
         if "color: #FFA500" not in self.check_status_label.styleSheet():
             self.check_status_label.setStyleSheet("color: #555555;")
@@ -544,52 +600,30 @@ class TranscriptionNewTab(TabInterface):
         self.log_view.append_log(MAIN_TAB_INDEX, summary)
 
     def start_transcription(self):
+        if self.transcription_in_progress:
+            return
         if not self.file_path or not self.duration or not self.slices:
             show_flying_message(self, "Missing required information")
             return
 
         slice_manager = self.segment_bar.slice_manager
-        selected_slices = slice_manager.get_selected_slices()
-
-        if selected_slices:
-            slices_to_transcribe = selected_slices
-        else:
-            slices_to_transcribe = slice_manager.get_transcribable_slices()
+        slices_to_transcribe = self._selected_indices()
 
         if not slices_to_transcribe:
             show_flying_message(self, "No slices available for transcription")
             return
 
         try:
-            selected_model = self.model_selector.currentText()
-            selected_provider = self.provider_selector.currentText()
-            if selected_model in ["---not configured---"] or selected_provider in [
-                "---invalid model---"
-            ]:
+            selected_model, selected_provider = self.model_selector.get_current_selection()
+            if not selected_model or not selected_provider:
                 show_flying_message(self, "Invalid model or provider selection")
                 return
-            assert (
-                self.transcriber.set_model_and_provider(
-                    selected_model, selected_provider
-                )
-                is True
-            )
-
-            self.transcribe_button.setEnabled(False)
-            self.transcription_in_progress = True
-            self.progress_bar.setValue(0)
-            self.progress_bar.show()
-            self.log_view.clear_for_new_run()
-
-            self.segment_bar.set_marked_slices(slices_to_transcribe)
-
-            for slice_idx in slices_to_transcribe:
-                slice_manager.set_slice_status(slice_idx, SliceStatus.SELECTED)
-                s = slice_manager.get_slice(slice_idx)
-                if s:
-                    self.log_view.ensure_slice_tab(
-                        slice_idx, s.start_time, s.duration
-                    )
+            if self._is_gemini():
+                self._start_gemini(selected_model, selected_provider, slices_to_transcribe)
+                return
+            if not self.transcriber.set_model_and_provider(selected_model, selected_provider):
+                raise ValueError(f"Invalid configuration for {selected_model} @ {selected_provider}")
+            self._begin_run(slices_to_transcribe)
 
             # Precompute result dir so external tool buttons can open it immediately
             self.last_result_dir = self.transcriber.get_result_dir_for(self.file_path)
@@ -635,8 +669,83 @@ class TranscriptionNewTab(TabInterface):
                 f"Call Stack:\n{traceback.format_exc()}"
             )
             self.log_view.append_log(MAIN_TAB_INDEX, error_message)
-            self.transcribe_button.setEnabled(True)
-            self.transcription_in_progress = False
+            self.transcription_finished(False)
+
+    def _begin_run(self, indices):
+        self.transcribe_button.setEnabled(False)
+        self.transcription_in_progress = True
+        self.model_selector.setEnabled(False)
+        self.llm_card.setEnabled(False)
+        self.llm_card.controls_container.setEnabled(False)
+        self.segment_bar.setEnabled(False)
+        self.progress_bar.setValue(0)
+        self.progress_bar.show()
+        self.log_view.clear_for_new_run()
+        self.segment_bar.set_marked_slices(indices)
+        manager = self.segment_bar.slice_manager
+        for index in indices:
+            manager.set_slice_status(index, SliceStatus.SELECTED)
+            item = manager.get_slice(index)
+            self.log_view.ensure_slice_tab(
+                index, item.start_time, item.duration,
+                display_index=index + 1 if self._is_gemini() else None,
+            )
+
+    def _start_gemini(self, model, provider, indices):
+        if self._show_gemini_validation():
+            show_flying_message(self, "Gemini requires actual slices shorter than 300s")
+            return
+        slices = self._gemini_slices()
+        selected = set(indices)
+        conflicts = [pair for pair in overlaps(slices) if selected.intersection(pair)]
+        if conflicts and not self.dry_run:
+            pairs = ", ".join(f"#{left + 1}/#{right + 1}" for left, right in conflicts)
+            if QMessageBox.question(
+                self, "Overlapping audio",
+                f"Slices {pairs} overlap. This can duplicate lines after alignment. Continue?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            ) != QMessageBox.Yes:
+                return
+        config = ModelResolver().resolve(model, provider)
+        if not config or config.api_scheme != "google-gemini" or (not config.token and not self.dry_run):
+            raise ValueError(f"Gemini model/provider not configured: {model} @ {provider}")
+        if not self.llm_card.get_prompt().strip():
+            raise ValueError("The transcription prompt is empty")
+        result_dir = self.transcriber.get_result_dir_for(self.file_path)
+        batch_size = self.llm_card.get_batch_size()
+        core = LLMAudioTranscriber(
+            config, self.file_path, result_dir, slices,
+            self.llm_card.get_prompt(), self.llm_card.get_user_input(),
+            self.llm_card.get_thinking_level(), self.llm_card.context_mode.currentData(),
+            batch_size=batch_size,
+        )
+        self._begin_run(indices)
+        self.last_result_dir = result_dir
+        self._gemini_scope = list(indices)
+        batch_info = f" • batch_size={batch_size}" if batch_size > 1 else ""
+        self.log_view.append_log(
+            MAIN_TAB_INDEX,
+            f"{model} @ {provider} • {len(indices)} slices{batch_info} • alignment prefix: {core.prefix}",
+        )
+        if self.perturbation_seed is not None:
+            self.log_view.append_log(MAIN_TAB_INDEX, "Audio perturbation applies to Whisper only.")
+        thread = GeminiTranscriptionThread(
+            core, indices, self.dry_run, self.preserve_audio_clips, self.llm_card.retranscribe.isChecked()
+        )
+        self.transcription_thread = thread
+        thread.log_signal.connect(self._on_thread_log)
+        thread.token_signal.connect(self._on_gemini_token)
+        thread.status_signal.connect(self._on_gemini_status)
+        thread.finished_signal.connect(self.transcription_finished)
+        thread.progress_signal.connect(self.progress_bar.setValue)
+        thread.start()
+        self.stop_button.setEnabled(True)
+
+    def _on_gemini_token(self, index, text):
+        self.log_view.append_log(index, text, newline=False)
+
+    def _on_gemini_status(self, index, status):
+        self.segment_bar.slice_manager.set_slice_status(index, SliceStatus(status))
 
     def _on_thread_log(self, slice_index: int, message: str):
         self.log_view.append_log(slice_index, message)
@@ -785,11 +894,24 @@ class TranscriptionNewTab(TabInterface):
         else:
             self.log_view.append_log(MAIN_TAB_INDEX, "Transcription failed or stopped")
 
-        self.transcribe_button.setEnabled(True)
+        manager = self.segment_bar.slice_manager
+        for index in self._gemini_scope:
+            if manager.get_slice_status(index) not in (SliceStatus.DONE, SliceStatus.FAILURE):
+                manager.reset_slice_to_idle(index)
+        self._gemini_scope = []
+        self.transcribe_button.setEnabled(bool(self.file_path and self.slices))
         self.transcription_in_progress = False
+        self.model_selector.setEnabled(True)
+        self.llm_card.setEnabled(True)
+        self.llm_card.controls_container.setEnabled(True)
+        self.segment_bar.setEnabled(True)
         self.progress_bar.hide()
         self.stop_button.setEnabled(False)
         self.segment_bar.clear_marked_slices()
+        if self._deferred_slice_update:
+            handler, args = self._deferred_slice_update
+            self._deferred_slice_update = None
+            handler(*args)
 
     def stop_transcription(self):
         if hasattr(self, "transcription_thread"):
@@ -873,8 +995,50 @@ class TranscriptionNewTab(TabInterface):
         else:
             show_flying_message(self, "Perturbation disabled")
         # Re-check when perturbation toggles (affects copy vs transcode)
-        if self.file_path and self.slices:
+        if self.file_path and self.slices and not self.transcription_in_progress:
             self._start_audio_size_check()
+
+
+class GeminiTranscriptionThread(QThread):
+    log_signal = pyqtSignal(int, str)
+    token_signal = pyqtSignal(int, str)
+    status_signal = pyqtSignal(int, str)
+    progress_signal = pyqtSignal(int)
+    finished_signal = pyqtSignal(bool, str)
+
+    def __init__(self, core, indices, dry_run, keep_audio, force):
+        super().__init__()
+        self.core = core
+        self.indices = tuple(indices)
+        self.dry_run = dry_run
+        self.keep_audio = keep_audio
+        self.force = force
+        self.stop_requested = False
+        self.completed = 0
+
+    def _status(self, index, state):
+        if state == "failure":
+            self.log_signal.emit(index, "\nSlice failed; see Main for details.")
+        if state == "done":
+            self.completed += 1
+            self.progress_signal.emit(int(100 * self.completed / len(self.indices)))
+        self.status_signal.emit(index, state)
+
+    def run(self):
+        try:
+            result = self.core.run(
+                self.indices, stopped=lambda: self.stop_requested, status=self._status,
+                on_token=self.token_signal.emit, dry_run=self.dry_run,
+                keep_audio=self.keep_audio, force=self.force,
+            )
+        except TranscriptionStopped:
+            self.log_signal.emit(MAIN_TAB_INDEX, "Stopped; completed slice files were kept.")
+            self.finished_signal.emit(False, str(self.core.result_dir))
+        except Exception as exc:
+            self.log_signal.emit(MAIN_TAB_INDEX, f"Gemini failed: {exc}")
+            self.finished_signal.emit(False, str(self.core.result_dir))
+        else:
+            self.finished_signal.emit(True, result)
 
 
 class TranscriptionThread(QThread):

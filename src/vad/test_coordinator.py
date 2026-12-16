@@ -208,13 +208,16 @@ class TestParallelAutoSliceCoordinator(unittest.TestCase):
     def tearDown(self):
         coordinator_module.extract_audio_strength_range_series = self._original_extractor
 
-    def _run(self, engine_factory, duration_sec, max_workers, store=None):
-        preset = get_slice_length_preset("~10min")
-        plan = build_auto_slice_probe_plan(0.0, duration_sec, preset)
+    def _run(self, engine_factory, duration_sec, max_workers, store=None, *,
+             label="~10min", start_base=0.0, include_amplitude=True):
+        preset = get_slice_length_preset(label)
+        plan = build_auto_slice_probe_plan(start_base, duration_sec, preset)
         request = VadAnalysisRequest(
             media_path="demo.wav",
-            time_range=VadTimeRange(plan[0].probe_range.start_sec, plan[-1].probe_range.end_sec),
+            time_range=(VadTimeRange(plan[0].probe_range.start_sec, plan[-1].probe_range.end_sec)
+                        if plan else VadTimeRange(0.0, duration_sec)),
             media_duration_sec=duration_sec,
+            include_amplitude=include_amplitude,
             amplitude_points_per_second=2,
             amplitude_sample_rate=8,
         )
@@ -302,6 +305,65 @@ class TestParallelAutoSliceCoordinator(unittest.TestCase):
         cuts = [update.confirmed_cut_sec for update in partial_updates if update.confirmed_cut_sec is not None]
         self.assertEqual(cuts, [600.0])
         self.assertEqual(output.status_message, "Auto Slice ready: 2 windows, 1 cuts")
+
+    def test_hard_limit_repairs_interior_gap_and_long_tail(self):
+        duration_sec = 1194.0
+        interior_repair = VadTimeRange(481.0, 541.0)
+        tail_repair = VadTimeRange(1079.0, 1139.0)
+
+        for use_cache in (False, True):
+            with self.subTest(use_cache=use_cache):
+                analyzed = []
+
+                class FakeEngine:
+                    def analyze_range(self, media_path, time_range, media_duration_sec, should_stop=None):
+                        start, end = time_range.start_sec, time_range.end_sec
+                        analyzed.append((start, end))
+                        return [SpeechSegment(start + 6 if end in (299.0, 897.0) else start, end)]
+
+                store = InMemoryVadResultStore()
+                if use_cache:
+                    store.merge_range_result(
+                        "demo.wav", "silero", duration_sec, interior_repair, [SpeechSegment(481.0, 541.0)]
+                    )
+                plan, output, updates = self._run(
+                    FakeEngine, duration_sec, max_workers=3, store=store, label="<5min", include_amplitude=False
+                )
+                cuts = [update.confirmed_cut_sec for update in updates if update.confirmed_cut_sec is not None]
+                self.assertEqual(cuts[-2:], [541.0, 1139.0])  # Interior repair arrives after later nominal cuts.
+                boundaries = [0.0, *sorted(cuts), duration_sec]
+                self.assertTrue(all(b - a <= 299.0 for a, b in zip(boundaries, boundaries[1:])))
+                expected = [task.probe_range for task in plan] + [tail_repair]
+                if not use_cache:
+                    expected.append(interior_repair)
+                self.assertCountEqual(analyzed, [(window.start_sec, window.end_sec) for window in expected])
+                self.assertEqual(output.status_message, "Auto Slice ready: 5 windows, 5 cuts")
+
+    def test_hard_limit_does_not_reprobe_valid_windows(self):
+        analyzed = []
+
+        class FakeEngine:
+            def analyze_range(self, media_path, time_range, media_duration_sec, should_stop=None):
+                analyzed.append(time_range)
+                return [SpeechSegment(time_range.start_sec, time_range.end_sec)]
+
+        plan, output, updates = self._run(
+            FakeEngine, 997.0, max_workers=2, label="<5min", start_base=100.0, include_amplitude=False
+        )
+        self.assertCountEqual(analyzed, [task.probe_range for task in plan])
+        self.assertCountEqual([update.confirmed_cut_sec for update in updates if update.confirmed_cut_sec is not None],
+                              [399.0, 698.0])
+        self.assertEqual(output.status_message, "Auto Slice ready: 2 windows, 2 cuts")
+
+    def test_required_cut_near_media_end_is_not_dropped(self):
+        class FakeEngine:
+            def analyze_range(self, media_path, time_range, media_duration_sec, should_stop=None):
+                return [SpeechSegment(time_range.start_sec, time_range.end_sec)]
+
+        _, output, updates = self._run(FakeEngine, 300.0, max_workers=1, label="<5min", include_amplitude=False)
+        self.assertEqual([update.confirmed_cut_sec for update in updates if update.confirmed_cut_sec is not None],
+                         [299.0])
+        self.assertEqual(output.status_message, "Auto Slice ready: 1 windows, 1 cuts")
 
     def test_stop_cancels_queued_windows(self):
         analyzed = []

@@ -1,6 +1,7 @@
 import unittest
 import sys
 from pathlib import Path
+import yaml
 
 # Ensure `src/` is on sys.path so `import chatbot_core...` works when running via unittest.
 SRC_DIR = Path(__file__).resolve().parents[1]
@@ -91,15 +92,18 @@ class TestThinkingResolver(unittest.TestCase):
         )
         self.assertEqual(res.gemini_thinking_config.get("thinking_level"), "MINIMAL")
 
-    def test_smoke_resolve_from_real_config(self):
-        """
-        Non-network smoke test: load config.yaml, resolve a model config, and resolve thinking.
-        """
-        resolver = ModelResolver()
-        cfg = resolver.resolve("gemini-2.5-flash", "aihubmix")
+    def test_smoke_resolve_from_example_config(self):
+        config_path = SRC_DIR.parent / "config.example.yaml"
+        root = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+        resolver = ModelResolver(config_path)
+        cfg = resolver.resolve("gemini-4-hydrogen", "aihubmix")
         self.assertIsNotNone(cfg)
-        res = resolve_thinking(cfg, None, task_key="assemble-sentence")
+        res = resolve_thinking(cfg, None, task_key="assemble-sentence", root_config=root)
         self.assertIsInstance(res.ui_supported_levels, list)
+        root["tasks"]["llm-transcription"]["default-thinking-level"] = "high"
+        default = resolve_thinking(cfg, None, task_key="llm-transcription", root_config=root)
+        high = resolve_thinking(cfg, "high", task_key="llm-transcription", root_config=root)
+        self.assertEqual(default.gemini_thinking_config, high.gemini_thinking_config)
 
 
 if __name__ == "__main__":

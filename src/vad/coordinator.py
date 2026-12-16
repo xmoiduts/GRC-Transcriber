@@ -11,6 +11,7 @@ import numpy as np
 from src.vad.auto_slicer import (
     AutoSliceProbeTask,
     SliceLengthPreset,
+    build_probe_range,
     choose_auto_cut_point,
     is_tail_cut,
 )
@@ -446,6 +447,9 @@ class ParallelAutoSliceCoordinator:
                         self._abort_event.set()
                         raise
 
+        if preset.is_hard_limit:
+            self._repair_hard_limit(probe_plan[0].base_sec if probe_plan else 0.0)
+
         return VadAnalysisOutput(
             amplitude_peak=self._strength_peak if request.include_amplitude else None,
             vad_result=self._store.get_result(request.media_path, request.engine_key),
@@ -454,6 +458,23 @@ class ParallelAutoSliceCoordinator:
             ),
         )
 
+    def _repair_hard_limit(self, start_base: float):
+        duration_sec = self._request.media_duration_sec
+        # Nominal windows are independent; an early cut followed by a late cut can
+        # leave an oversized slice. Fill those gaps, including the final tail.
+        previous = start_base
+        for boundary in [*sorted(set(self._cut_secs)), duration_sec]:
+            while boundary > previous + self._preset.seconds:
+                self._raise_if_stopped()
+                window = build_probe_range(previous, duration_sec, self._preset)
+                task = AutoSliceProbeTask(self._total_windows, previous, previous + self._preset.seconds, window)
+                self._total_windows += 1
+                cut_sec = self._run_task(task, repair=True)
+                if cut_sec is None or cut_sec <= previous:
+                    raise ValueError("Hard-limit Auto Slice could not advance to the next cut")
+                previous = cut_sec
+            previous = boundary
+
     def _thread_engine(self):
         engine = getattr(self._thread_state, "engine", None)
         if engine is None:
@@ -461,36 +482,46 @@ class ParallelAutoSliceCoordinator:
             self._thread_state.engine = engine
         return engine
 
-    def _run_task(self, task: AutoSliceProbeTask):
+    def _run_task(self, task: AutoSliceProbeTask, *, repair=False):
         self._raise_if_stopped()
-        engine = self._thread_engine()
         window = task.probe_range
         self._push_active_range(window)
         try:
             strength_patch = None
             if self._request.include_amplitude:
                 strength_patch = _extract_range_strength_patch(self._request, window, self._effective_should_stop)
-            segments = engine.analyze_range(
-                media_path=self._request.media_path,
-                time_range=window,
-                media_duration_sec=self._request.media_duration_sec,
-                should_stop=self._effective_should_stop,
-            )
+            cached = self._store.get_result(self._request.media_path, self._request.engine_key) if repair else None
+            if cached and any(
+                covered.start_sec <= window.start_sec and window.end_sec <= covered.end_sec
+                for covered in cached.covered_ranges
+            ):
+                segments = cached.speech_segments
+            else:
+                segments = list(self._thread_engine().analyze_range(
+                    media_path=self._request.media_path,
+                    time_range=window,
+                    media_duration_sec=self._request.media_duration_sec,
+                    should_stop=self._effective_should_stop,
+                ))
             self._raise_if_stopped()
             cut_sec = choose_auto_cut_point(
                 base_sec=task.base_sec,
                 duration_sec=self._request.media_duration_sec,
                 preset=self._preset,
-                speech_segments=list(segments),
+                speech_segments=segments,
                 strength_patch=strength_patch,
             )
-            if is_tail_cut(cut_sec, self._request.media_duration_sec):
+            if repair:
+                # This cut is required even if it leaves a very short last slice.
+                cut_sec = min(cut_sec, task.target_sec)
+            elif not self._preset.is_hard_limit and is_tail_cut(cut_sec, self._request.media_duration_sec):
                 cut_sec = None
         except Exception:
             self._pop_active_range(window)
             raise
 
-        self._merge_window_result(window, list(segments), strength_patch, cut_sec)
+        self._merge_window_result(window, segments, strength_patch, cut_sec)
+        return cut_sec
 
     def _merge_window_result(
         self,

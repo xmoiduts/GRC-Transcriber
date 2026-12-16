@@ -22,10 +22,13 @@ Output:
 
 import argparse
 import math
-import re
 import sys
+from pathlib import Path
 
-from util.text_metrics import is_cjk, calc_length
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.util.axis_line import parse_axis_line
+from src.util.text_metrics import calc_length
 
 
 def parse_subtitle_line(line: str) -> tuple[float, float, str] | None:
@@ -38,13 +41,9 @@ def parse_subtitle_line(line: str) -> tuple[float, float, str] | None:
     if not line:
         return None
     
-    # Match pattern: {number} {number} text
-    match = re.match(r'^\{([\d.]+)\}\s*\{([\d.]+)\}\s*(.*)$', line)
-    if match:
-        start = float(match.group(1))
-        end = float(match.group(2))
-        text = match.group(3)
-        return (start, end, text)
+    row = parse_axis_line(line.lstrip("\ufeff"))
+    if row.start is not None and row.end is not None:
+        return (row.start, row.end, row.text)
     
     return None
 

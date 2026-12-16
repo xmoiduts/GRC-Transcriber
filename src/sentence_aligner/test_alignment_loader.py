@@ -12,6 +12,17 @@ from sentence_aligner.alignment_loader import build_aligned_rows, parse_axis_fil
 
 
 class TestAlignmentLoader(unittest.TestCase):
+    def test_speaker_metadata_on_start_only_translation(self):
+        records = self._parse_text(
+            side="trans",
+            text="{2.00} {c-A} {scene-test} 对应译文\n{3.00} 下一行\n{4.00} {c-B}\n",
+        )
+        self.assertEqual([row.end_sec for row in records], [None, None, None])
+        self.assertEqual([row.speaker for row in records], ["A", "A", "B"])
+        self.assertEqual(records[0].tags, ("c-A", "scene-test"))
+        self.assertEqual(records[0].text, "对应译文")
+        self.assertEqual(records[2].text, "")
+
     def test_parse_axis_file_preserves_malformed_rows(self):
         records = self._parse_text(
             side="orig",

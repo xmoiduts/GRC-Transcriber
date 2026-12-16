@@ -41,6 +41,7 @@ class SliceManager(QObject):
     slices_updated = pyqtSignal()  # 当slice列表被更新时发出
     decision_changed = pyqtSignal(int)  # (slice_index) when audio_decision is set
     slice_progress_changed = pyqtSignal(int, float)  # (slice_index, pct 0-100)
+    slice_start_changed = pyqtSignal(int)
 
     def __init__(self):
         super().__init__()
@@ -81,6 +82,7 @@ class SliceManager(QObject):
             self.slices[index].actual_start = actual_start
             # Keep existing audio_decision: start-offset tweaks rarely change
             # copy/transcode mode enough to warrant blocking a re-check.
+            self.slice_start_changed.emit(index)
 
     def get_slice_actual_start(self, index: int) -> Optional[float]:
         """获取slice的实际开始时间"""

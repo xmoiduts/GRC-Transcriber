@@ -22,6 +22,8 @@ class SliceLengthPreset:
 
 SLICE_LENGTH_PRESETS = {
     "~10min": SliceLengthPreset("~10min", 600, "soft", 60, 60),
+    # Leave room for MP3 frame padding under Gemini's strict 300-second limit.
+    "<5min": SliceLengthPreset("<5min", 299, "hard", 60, 0),
     "<3min": SliceLengthPreset("<3min", 180, "hard", 60, 0),
     "<1min": SliceLengthPreset("<1min", 60, "hard", 30, 0),
     "<30s": SliceLengthPreset("<30s", 30, "hard", 30, 0),

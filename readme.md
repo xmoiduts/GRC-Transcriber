@@ -60,6 +60,21 @@ copy the `config.example.yaml` as `config.yaml` and modify before using the tran
    - Monitor progress
    - View transcription results
 
+### Gemini audio → sentence axis
+
+1. Install `google-genai` and make sure `ffmpeg` and `ffprobe` are on `PATH`.
+   Select a configured Gemini `audio-input` model/provider in **Transcription New**.
+2. Use **Time Slicer** or **VAD-exp** to create slices under 300 seconds without
+   overlap. Leaving a few seconds of margin avoids the MP3 padding crossing the
+   limit. In the Gemini prompt card, add the host and character names to
+   **Additional Notes** and run **Transcribe**. `Summary + Tail` is the default.
+3. Review the one-line-per-utterance transcripts in `aligning/` and the raw
+   responses in `llm_raw/`. Run the [CDGZ aligner workflow](.cursor/skills/cdgz-aligner/SKILL.md)
+   using the prefix shown in the Main log. This path produces
+   `句轴原文_aligned.txt` without generating a rough sentence axis first.
+
+Speaker switches use `{c-name}`; see the [sentence-axis format](doc/sentence-axis-format.md).
+
 ## Project Structure
 
 - `src/`
@@ -72,5 +87,4 @@ copy the `config.example.yaml` as `config.yaml` and modify before using the tran
 
 ## Notes
 
-- Maximum file size for transcription: 25MB each segment per OpenAI's API limitation
-- Recommended audio segment length: ~10 minutes at 128Kbps audio track for optimal results, segment duration varies for other bitrates
+- Whisper: maximum file size 25MB per segment; recommended length ~10 minutes at 128Kbps.

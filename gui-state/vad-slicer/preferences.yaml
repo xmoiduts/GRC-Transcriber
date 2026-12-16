@@ -8,9 +8,12 @@ lookaround:
   <3min:
     after_seconds: 0
     before_seconds: 60
+  <5min:
+    after_seconds: 0
+    before_seconds: 60
   ~10min:
     after_seconds: 60
     before_seconds: 60
 slice_length:
-  preset: ~10min
+  preset: <5min
 version: 1

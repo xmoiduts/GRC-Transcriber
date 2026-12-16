@@ -95,6 +95,8 @@ def get_task_default_thinking_level(root_config: Dict[str, Any], task_key: str) 
             default-thinking-level: low
     """
     tasks = (root_config or {}).get("tasks", {}) or {}
+    if task_key == "llm-transcription":
+        return (tasks.get(task_key) or {}).get("default-thinking-level")
     sb = tasks.get("sentence-builder", {}) or {}
     task_cfg = sb.get(task_key, {}) or {}
     return task_cfg.get("default-thinking-level")

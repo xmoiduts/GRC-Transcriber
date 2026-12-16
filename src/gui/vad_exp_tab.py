@@ -1,5 +1,6 @@
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import QLabel, QVBoxLayout, QFrame, QHBoxLayout, QPushButton
+from math import ceil
 from pathlib import Path
 
 from src.configuration_manager.configuration_manager import ConfigManager
@@ -349,7 +350,11 @@ class VADExpTab(TabInterface):
 
         row = request_context.get("row")
         if is_auto_slice and analysis_output.confirmed_cut_sec is not None and row is self.active_auto_row:
-            row.add_confirmed_cut(analysis_output.confirmed_cut_sec)
+            cut_sec = analysis_output.confirmed_cut_sec
+            # Use the same rounding as the media end when exporting a hard-limited slice.
+            if request_context.get("hard_limit"):
+                cut_sec = ceil(cut_sec)
+            row.add_confirmed_cut(cut_sec)
 
     def _on_parse_success(self, generation: int, analysis_output):
         if generation != self.parse_generation:
@@ -486,7 +491,9 @@ class VADExpTab(TabInterface):
         self.parse_generation += 1
         generation = self.parse_generation
         self.current_request_range = None
-        self.current_request_context = {"purpose": "auto_slice", "row": row, "generation": generation}
+        self.current_request_context = {
+            "purpose": "auto_slice", "row": row, "generation": generation, "hard_limit": preset.is_hard_limit,
+        }
 
         worker_count = min(self.auto_slice_workers, len(probe_plan))
         self.timeline_panel.set_audio_status_message("Running Auto Slice probes...")

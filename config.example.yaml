@@ -1,6 +1,6 @@
 meta:
   config-version: "1.0"
-  last_updated: "2026-02-10"
+  last_updated: "2026-12-16"
 api:
   # API Token is the unique core, others surround it.
   providers:
@@ -126,6 +126,7 @@ api:
       providers:
         aihubmix:  # api-name omitted, uses model key "deepseek-chat"
 
+    # Qwen3 Max (tiered pricing example)
     qwen3-max-2026-01-23:
       display-name: "Qwen3 Max (2026-01-23)"
       api-scheme: "openai-gpt"
@@ -149,9 +150,118 @@ api:
         aihubmix:
           api-name: qwen3-max-2026-01-23
 
-    # Gemini 3 Flash
-    gemini-3-flash-preview:
-      display-name: "Gemini 3 Flash Preview"
+    # Gemini 4 Carbon (flagship deep reasoning)
+    gemini-4-carbon:
+      display-name: "Gemini 4 Carbon"
+      api-scheme: "google-gemini"
+      model-family: "Gemini"
+      thinking-level-scheme: "google-gemini-4-level"
+      applicable-tasks:
+        - text-chat
+        - audio-transcription
+        - image-analysis
+      max-input-tokens: 1048576
+      max-output-tokens: 65536  # default sync; up to 1048576 with long decode
+      additional-capabilities:
+        - audio-input
+        - image-input
+      pricing:
+        input-usd-per-mTok: 4.0
+        output-usd-per-mTok: 20.0
+      parameters:
+        temperature-range: [0.0, 2.0]
+        top-p-range: [0.0, 1.0]
+        default-temperature: 1.0
+        default-top-p: 0.95
+      providers:
+        aihubmix:  # api-name omitted, uses model key
+          # per-model/provider endpoint override (Gemini path prefix)
+          endpoint: https://aihubmix.com/gemini
+
+    # Gemini 4 Neon (frontier interactive reasoning)
+    gemini-4-neon:
+      display-name: "Gemini 4 Neon"
+      api-scheme: "google-gemini"
+      model-family: "Gemini"
+      thinking-level-scheme: "google-gemini-4-level"
+      applicable-tasks:
+        - text-chat
+        - audio-transcription
+        - image-analysis
+      max-input-tokens: 1048576
+      max-output-tokens: 65536  # default sync; up to 1048576 with long decode
+      additional-capabilities:
+        - audio-input
+        - image-input
+      pricing:
+        input-usd-per-mTok: 3.0
+        output-usd-per-mTok: 15.0
+      parameters:
+        temperature-range: [0.0, 2.0]
+        top-p-range: [0.0, 1.0]
+        default-temperature: 1.0
+        default-top-p: 0.95
+      providers:
+        aihubmix:
+          endpoint: https://aihubmix.com/gemini
+
+    # Gemini 4 Hydrogen (fast, cost-efficient; replaces 3.8 Flash / 3 Flash / 2.5 Pro)
+    gemini-4-hydrogen:
+      display-name: "Gemini 4 Hydrogen"
+      api-scheme: "google-gemini"
+      model-family: "Gemini"
+      thinking-level-scheme: "google-gemini-4-level"
+      applicable-tasks:
+        - text-chat
+        - audio-transcription
+        - image-analysis
+      max-input-tokens: 1048576
+      max-output-tokens: 65536  # default sync; up to 1048576 with long decode
+      additional-capabilities:
+        - audio-input
+        - image-input
+      pricing:
+        input-usd-per-mTok: 1.5
+        output-usd-per-mTok: 7.5
+      parameters:
+        temperature-range: [0.0, 2.0]
+        top-p-range: [0.0, 1.0]
+        default-temperature: 1.0
+        default-top-p: 0.95
+      providers:
+        aihubmix:
+          endpoint: https://aihubmix.com/gemini
+
+    # Gemini 3.8 Flash (active stable Flash; note: minimal thinking level not supported)
+    gemini-3.8-flash:
+      display-name: "Gemini 3.8 Flash"
+      api-scheme: "google-gemini"
+      model-family: "Gemini"
+      thinking-level-scheme: "google-gemini-4-level"
+      applicable-tasks:
+        - text-chat
+        - audio-transcription
+        - image-analysis
+      max-input-tokens: 1048576
+      max-output-tokens: 65536
+      additional-capabilities:
+        - audio-input
+        - image-input
+      pricing:
+        input-usd-per-mTok: 0.75   # $0.75 through 2026-12-31; $1.50 starting 2027-01-01
+        output-usd-per-mTok: 3.75  # $3.75 through 2026-12-31; $7.50 starting 2027-01-01
+      parameters:
+        temperature-range: [0.0, 2.0]
+        top-p-range: [0.0, 1.0]
+        default-temperature: 1.0
+        default-top-p: 0.95
+      providers:
+        aihubmix:
+          endpoint: https://aihubmix.com/gemini
+
+    # Gemini 3.5 Flash-Lite (fastest, lowest-cost; replaces 3.1 Flash-Lite / 2.5 Flash / 2.5 Flash-Lite)
+    gemini-3.5-flash-lite:
+      display-name: "Gemini 3.5 Flash-Lite"
       api-scheme: "google-gemini"
       model-family: "Gemini"
       thinking-level-scheme: "google-gemini-3-level"
@@ -165,65 +275,7 @@ api:
         - audio-input
         - image-input
       pricing:
-        input-usd-per-mTok: 0.5
-        output-usd-per-mTok: 3
-      parameters:
-        temperature-range: [0.0, 2.0]
-        top-p-range: [0.0, 1.0]
-        default-temperature: 1.0
-        default-top-p: 0.95
-      providers:
-        aihubmix:
-          # per-model/provider endpoint override (Gemini path prefix)
-          endpoint: https://aihubmix.com/gemini
-
-    # Gemini 2.5 Pro (tiered pricing example)
-    gemini-2.5-pro:
-      display-name: "Gemini 2.5 Pro"
-      api-scheme: "google-gemini"
-      model-family: "Gemini"
-      thinking-level-scheme: "google-gemini-version-2-5-budget"
-      max-thinking-tokens: 32768
-      applicable-tasks:
-        - text-chat
-        - audio-transcription
-        - image-analysis
-      max-input-tokens: 1048576
-      max-output-tokens: 65536
-      additional-capabilities:
-        - audio-input
-        - image-input
-      pricing:
-        input-usd-per-mTok: [1.25, 2.5]  # [<=200k tokens, >200k tokens]
-        output-usd-per-mTok: [10.0, 15.0]
-        tiered-pricing-thresholds: [200000, 1048576]
-      parameters:
-        temperature-range: [0.0, 2.0]
-        top-p-range: [0.0, 1.0]
-        default-temperature: 1.0
-        default-top-p: 0.95
-      providers:
-        aihubmix:  # api-name omitted, uses model key
-          endpoint: https://aihubmix.com/gemini
-
-    # Gemini 2.5 Flash
-    gemini-2.5-flash:
-      display-name: "Gemini 2.5 Flash"
-      api-scheme: "google-gemini"
-      model-family: "Gemini"
-      thinking-level-scheme: "google-gemini-version-2-5-budget"
-      max-thinking-tokens: 24576
-      applicable-tasks:
-        - text-chat
-        - audio-transcription
-        - image-analysis
-      max-input-tokens: 1048576
-      max-output-tokens: 65536
-      additional-capabilities:
-        - audio-input
-        - image-input
-      pricing:
-        input-usd-per-mTok: 0.3  # audio: 1.0
+        input-usd-per-mTok: 0.3  # text / image / video / audio
         output-usd-per-mTok: 2.5
       parameters:
         temperature-range: [0.0, 2.0]
@@ -234,33 +286,9 @@ api:
         aihubmix:
           endpoint: https://aihubmix.com/gemini
 
-    # Gemini 2.5 Flash-Lite
-    gemini-2.5-flash-lite:
-      display-name: "Gemini 2.5 Flash-Lite"
-      api-scheme: "google-gemini"
-      model-family: "Gemini"
-      thinking-level-scheme: "google-gemini-version-2-5-budget"
-      max-thinking-tokens: 24576
-      applicable-tasks:
-        - text-chat
-        - audio-transcription
-        - image-analysis
-      max-input-tokens: 1048576
-      max-output-tokens: 65536
-      additional-capabilities:
-        - audio-input
-        - image-input
-      pricing:
-        input-usd-per-mTok: 0.1  # audio: 0.3
-        output-usd-per-mTok: 0.4
-      parameters:
-        temperature-range: [0.0, 2.0]
-        top-p-range: [0.0, 1.0]
-        default-temperature: 1.0
-        default-top-p: 0.95
-      providers:
-        aihubmix:
-          endpoint: https://aihubmix.com/gemini
+    # Reference snippet: budget-based Gemini thinking (e.g. legacy Gemini 2.5)
+    #   thinking-level-scheme: "google-gemini-version-2-5-budget"
+    #   max-thinking-tokens: 24576  # required for percent -> thinking_budget mapping
 
     whisper-large-v3:
       display-name: "Whisper Large v3"
@@ -340,6 +368,8 @@ tasks:
         note: openai basic whisper model
       whisper-large-v3:
         note: claimed higher quality than whisper-1, but may be tuned too aggresive
+  llm-transcription:
+    default-thinking-level: auto
   vad:
     parallel_workers: 4
     # Internal chunk size for long parallel VAD analysis; auto-slicer slice length is stored separately.
@@ -387,6 +417,8 @@ thinking-level-schemes:
         mid: medium
         high: high
 
+  # Reference scheme for budget-based Gemini models (e.g. legacy Gemini 2.5);
+  # pair with `max-thinking-tokens` on the model entry.
   google-gemini-version-2-5-budget:
     provider-kind: google-gemini
     supported-levels: [auto, "no", low, mid, high]
@@ -400,6 +432,7 @@ thinking-level-schemes:
         high: 0.70
       min-enabled-budget: 128
 
+  # For Gemini 3 models supporting MINIMAL thinking (e.g. gemini-3.5-flash-lite)
   google-gemini-3-level:
     provider-kind: google-gemini
     supported-levels: [auto, low, mid, high]
@@ -410,6 +443,18 @@ thinking-level-schemes:
         mid: MEDIUM
         high: HIGH
       no-fallback-level: MINIMAL
+
+  # For Gemini 4 models and gemini-3.8-flash (MINIMAL is not supported and errors)
+  google-gemini-4-level:
+    provider-kind: google-gemini
+    supported-levels: [auto, low, mid, high]
+    gemini:
+      mode: thinking_level
+      level-enum:
+        low: LOW
+        mid: MEDIUM
+        high: HIGH
+      no-fallback-level: LOW
 
 paths:
   tmp_dir: "./tmp_audio_segments"

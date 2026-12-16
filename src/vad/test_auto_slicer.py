@@ -105,6 +105,13 @@ class TestAutoSliceProbePlan(unittest.TestCase):
             [(120.0, 180.0), (300.0, 360.0)],
         )
 
+    def test_five_minute_preset_leaves_room_for_encoding_padding(self):
+        preset = get_slice_length_preset("<5min")
+        self.assertTrue(preset.is_hard_limit)
+        plan = build_auto_slice_probe_plan(0.0, 600.0, preset)
+        self.assertEqual([task.probe_range for task in plan],
+                         [VadTimeRange(239.0, 299.0), VadTimeRange(538.0, 598.0)])
+
     def test_cut_near_media_end_is_tail(self):
         duration = 1230.0
         cut = choose_auto_cut_point(

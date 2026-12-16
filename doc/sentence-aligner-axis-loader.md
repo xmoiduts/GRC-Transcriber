@@ -4,7 +4,7 @@
 
 This document records the data contract introduced for `Sentence Aligner`
 after it stopped reading `subtitles-bilang.srt` and started loading
-`句轴原文.txt` and `句轴译文.txt` directly.
+`句轴原文_aligned.txt` (falling back to `句轴原文.txt`) and `句轴译文.txt` directly.
 
 The UI itself is still experimental, but the parsing, row-building, and
 preview-safety behavior are now explicit enough that they should be treated as
@@ -26,7 +26,7 @@ order:
 
 The tab only loads data when both files exist in the chosen directory:
 
-- `句轴原文.txt`
+- `句轴原文_aligned.txt` or `句轴原文.txt`
 - `句轴译文.txt`
 
 If either file is missing, the table is cleared and waveform preview is also
@@ -41,7 +41,9 @@ Current fields:
 - `side`: `orig` or `trans`
 - `line_index`: original line order within that file
 - `raw_line`: full source line
-- `text`: remaining text payload after leading timestamp tokens
+- `text`: remaining text payload after leading timestamp and metadata tokens
+- `tags`: explicit metadata, including a speaker change when present
+- `speaker`: effective speaker inherited in source-file order before sorting
 - `raw_time_text`: joined raw timestamp tokens for display/debugging
 - `raw_start_token`
 - `raw_end_token`
@@ -61,9 +63,12 @@ Examples:
 ```text
 {26.04} {28.92} 次回予告
 {32.08} 世界で一番可愛いよ
+{33.10} {c-アリス} 对应译文
 {147b 破损时间戳
 {1475.31s} malformed
 ```
+
+See [句轴与无轴听写格式](sentence-axis-format.md) for the full tag syntax.
 
 ### Parse statuses
 

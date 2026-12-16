@@ -151,13 +151,15 @@ class GroupedLogView(QWidget):
         start: float,
         duration: float,
         initial_status: str = SliceStatus.SELECTED.value,
+        *,
+        display_index: int | None = None,
     ) -> int:
         """Create tab for slice if missing. Returns QTabWidget index."""
         if slice_index in self._slice_to_tab:
             return self._slice_to_tab[slice_index]
 
         end = int(start + duration)
-        title = f"{int(start)}s-{end}s #{slice_index}"
+        title = f"{int(start)}s-{end}s #{slice_index if display_index is None else display_index}"
         browser = QTextBrowser()
         browser.setOpenExternalLinks(False)
         tab_idx = self.tabs.addTab(browser, title)
@@ -166,7 +168,7 @@ class GroupedLogView(QWidget):
         self.tab_bar.set_tab_meta(tab_idx, initial_status, 0.0)
         return tab_idx
 
-    def append_log(self, slice_index: int, message: str):
+    def append_log(self, slice_index: int, message: str, *, newline=True):
         """Append log line. slice_index=-1 means Main."""
         if slice_index == MAIN_TAB_INDEX or slice_index < 0:
             browser = self._main_browser
@@ -179,7 +181,8 @@ class GroupedLogView(QWidget):
         cursor.movePosition(cursor.End)
         browser.setTextCursor(cursor)
         browser.insertPlainText(message)
-        browser.insertHtml("<br>")
+        if newline:
+            browser.insertHtml("<br>")
         browser.verticalScrollBar().setValue(browser.verticalScrollBar().maximum())
 
     def set_slice_status(self, slice_index: int, status_value: str):

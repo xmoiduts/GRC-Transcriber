@@ -77,10 +77,13 @@ class ModelSelectorPopup(QFrame):
         self, 
         applicable_task: str,
         max_height: int = 400,
-        parent=None
+        parent=None,
+        *,
+        model_filter=None,
     ):
         super().__init__(parent)
         self.applicable_task = applicable_task
+        self._model_filter = model_filter
         self.max_height = max_height
         
         self._config: Dict = {}
@@ -339,7 +342,9 @@ class ModelSelectorPopup(QFrame):
         
         for model_key, model_data in models_config.items():
             applicable_tasks = model_data.get('applicable-tasks', [])
-            if self.applicable_task in applicable_tasks:
+            eligible = (self._model_filter(model_key, model_data) if self._model_filter
+                        else self.applicable_task in applicable_tasks)
+            if eligible:
                 self._models[model_key] = model_data
                 family = model_data.get('model-family', 'Other')
                 families_set.add(family)
